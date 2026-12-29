@@ -1,6 +1,6 @@
 //! The thread that owns the file tree. The window only ever sees finished results.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -16,7 +16,7 @@ use crate::text;
 const POINT_BUDGET: usize = 100_000;
 const SCENE_INTERVAL: Duration = Duration::from_secs(1);
 const INFO_INTERVAL: Duration = Duration::from_millis(200);
-const MAX_ROWS: usize = 12;
+const MAX_ROWS: usize = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -146,7 +146,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn run(root: &PathBuf, shared: &Shared) {
+fn run(root: &Path, shared: &Shared) {
     let mut publisher = Publisher::new(shared, root);
     let result = scan(
         root,
@@ -212,7 +212,7 @@ struct Publisher<'a> {
 }
 
 impl<'a> Publisher<'a> {
-    fn new(shared: &'a Shared, root: &PathBuf) -> Self {
+    fn new(shared: &'a Shared, root: &Path) -> Self {
         let volume_used = normalize_root(root)
             .ok()
             .filter(|full| full.parent().is_none())
@@ -390,7 +390,6 @@ fn display_path(path: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::Path;
     use tempfile::tempdir;
 
     fn start(root: &Path) -> Worker {

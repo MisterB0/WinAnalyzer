@@ -109,7 +109,7 @@ impl Animation {
             .sqrt();
         let bend = (std::f32::consts::PI * t).sin() * 0.13 * distance;
         let direction = [
-            (p.seed * 6.28).sin(),
+            (p.seed * 6.0).sin(),
             (p.seed * 17.0).cos(),
             (p.seed * 31.0).sin(),
         ];
@@ -217,7 +217,11 @@ impl Animation {
             .collect();
         let mut boxes = Vec::with_capacity(scene.boxes.len() + 1);
         for b in &scene.boxes {
-            let to_brightness = brightness(b.level, b.dir == scene.focus);
+            let to_brightness = brightness(
+                b.level,
+                b.dir == scene.focus,
+                b.half[0].min(b.half[2]) / scale,
+            );
             let ((center, half), from_brightness) = match old_boxes.get(&b.dir) {
                 Some(&i) => (self.box_at(i, now), self.brightness_at(i, now)),
                 None => ((b.center, b.half), 0.0),
@@ -294,13 +298,15 @@ impl Animation {
     }
 }
 
-/// How clearly the outline of a box is drawn.
-fn brightness(level: i32, is_focus: bool) -> f32 {
+/// How clearly the outline of a box is drawn. `size` is relative to the opened folder.
+fn brightness(level: i32, is_focus: bool, size: f64) -> f32 {
+    // Hundreds of tiny outlines would add up to a gray wall that hides the points.
+    let visible = (size as f32 / 0.03).min(1.0).powi(2);
     match level {
         _ if is_focus => 0.75,
-        1 => 1.0,
-        2 => 0.4,
-        l if l > 2 => 0.13,
+        1 => 0.25 + 0.75 * visible,
+        2 => 0.4 * visible,
+        l if l > 2 => 0.13 * visible,
         _ => 0.16,
     }
 }
@@ -486,6 +492,14 @@ mod tests {
             assert!((p[1] - 0.5).abs() < 0.1);
             assert!((0.19..=0.41).contains(&p[0].hypot(p[2])));
         }
+    }
+
+    #[test]
+    fn small_boxes_are_drawn_faintly() {
+        assert!(brightness(2, false, 0.002) < 0.01);
+        assert!(brightness(2, false, 0.1) > 0.3);
+        assert!(brightness(1, false, 0.002) > 0.2);
+        assert_eq!(brightness(0, true, 0.5), 0.75);
     }
 
     #[test]
