@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<!-- WEGWERF-PROTOTYP: prüft nur, ob sich die Ansichten gut anfühlen. Alle Daten sind erfunden. -->
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WinAnalyzer Prototyp</title>
+<style>
+:root{color-scheme:dark;--bg:#000;--ink:#fff;--line:#5c5c5c;--on:#3d3d3d;--pick:#262626}
+*{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+html,body{height:100%;overflow:hidden}
+body{display:grid;grid-template-columns:minmax(0,1fr) 292px;background:var(--bg);color:var(--ink);
+ font:15px/1.35 Bahnschrift,"DIN Alternate","Segoe UI",sans-serif}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;text-align:left}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+#stage{position:relative;overflow:hidden;min-height:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas.drag{cursor:grabbing}canvas.hit{cursor:pointer}
+#head{position:absolute;left:22px;top:18px;right:22px;pointer-events:none}
+#crumbs{display:flex;flex-wrap:wrap;gap:2px 0}
+#crumbs button{pointer-events:auto;padding:2px 0}
+#crumbs button:hover{text-decoration:underline}
+#crumbs button:not(:last-child)::after{content:"\\";padding:0 6px;display:inline-block}
+#total{font-size:42px;font-weight:300;font-stretch:85%;line-height:1.1;font-variant-numeric:tabular-nums}
+#sub{font-variant-numeric:tabular-nums;max-width:34em}
+#labels button{position:absolute;left:0;top:0;padding:3px 7px;background:rgba(0,0,0,.78);border-radius:3px;white-space:nowrap;
+ font-size:14px;line-height:1.2;transition:opacity .2s;will-change:transform}
+#labels button:hover{background:var(--pick)}
+#labels span{}
+#labels .plain{background:none;pointer-events:none}
+#bar{position:absolute;left:22px;right:22px;bottom:18px;display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;pointer-events:none}
+#bar>*{pointer-events:auto}
+.seg{display:flex;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:3px}
+.seg button{padding:8px 13px;border-radius:4px;display:flex;gap:8px;align-items:center}
+.seg button[aria-pressed=true]{background:var(--on)}
+.seg svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.5}
+#rescan{padding:8px 4px;text-decoration:underline;text-underline-offset:3px}
+#side{border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0;padding:18px 16px;overflow:auto}
+#side h2{font-size:17px;font-weight:600;margin-bottom:8px}
+.row{display:block;width:100%;padding:7px 6px;border-radius:4px}
+.row:not(:disabled):hover{background:var(--pick)}.row:disabled{cursor:default}
+.row .t{display:flex;justify-content:space-between;gap:10px}
+.row .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .s{white-space:nowrap;font-variant-numeric:tabular-nums}
+.row .b{display:flex;height:6px;margin-top:4px}.row .b i{display:block;height:100%}
+#types{margin-top:auto;padding-top:18px}
+#types div{display:flex;flex-wrap:wrap;gap:2px}
+#types button{padding:5px 8px;border-radius:4px;display:flex;gap:7px;align-items:center}
+#types button:hover{background:var(--pick)}
+#types button[aria-pressed=true]{background:var(--on)}
+#types i{width:11px;height:11px;border-radius:50%}
+#tip{position:absolute;left:0;top:0;pointer-events:none;background:var(--bg);border:1px solid var(--line);padding:6px 10px;border-radius:4px;max-width:280px;opacity:0;font-size:14px}
+@media(max-width:760px){body{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) 34%}
+ #side{padding:12px 14px;border-left:0;border-top:1px solid var(--line)}#types{padding-top:10px}#total{font-size:32px}.seg button{padding:7px 9px}}
+</style>
+</head>
+<body>
+<main id="stage">
+ <canvas id="c" aria-label="Darstellung des Laufwerks. Die Liste daneben enthält dieselben Angaben."></canvas>
+ <div id="labels"></div>
+ <div id="head"><nav id="crumbs" aria-label="Pfad"></nav><div id="total"></div><div id="sub"></div></div>
+ <div id="bar">
+  <div class="seg" id="views">
+   <button data-v="box"><svg viewBox="0 0 18 18"><path d="M2 5.5 9 2l7 3.5v7L9 16l-7-3.500zM2 5.500 9 9l7-3.500M9 9v7"/></svg>Boxen</button>
+   <button data-v="cloud"><svg viewBox="0 0 18 18"><circle cx="5" cy="6" r="1.500"/><circle cx="8" cy="4" r="1"/><circle cx="7.500" cy="8.500" r="1"/><circle cx="13" cy="12" r="2"/><circle cx="10" cy="14.500" r="1"/><circle cx="14.500" cy="7.500" r="1"/></svg>Punktwolke</button>
+   <button data-v="tree"><svg viewBox="0 0 18 18"><path d="M9 17V9M9 11 4 6M9 9l4-5M4 6V2M4 6H1.500M13 4V1.500M13 4h3.500"/></svg>Baum</button>
+  </div>
+  <div class="seg" id="dims"><button data-d="3">3D</button><button data-d="2">2D</button></div>
+  <button id="rescan">Scan wiederholen</button>
+ </div>
+ <div id="tip"></div>
+</main>
+<aside id="side"><h2 id="ltitle"></h2><div id="list"></div><section id="types"><h2>Dateitypen</h2><div></div></section></aside>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), calm=matchMedia('(prefers-reduced-motion:reduce)').matches;
+const clamp=(x,a,b)=>Math.min(b,Math.max(a,x)), hex=h=>[1,3,5].map(i=>parseInt(h.substr(i,2),16)/255);
+// ---------- Erfundene Daten ----------
+let sd=20260;const rnd=()=>{sd=sd+0x6D2B79F5|0;let t=Math.imul(sd^sd>>>15,1|sd);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+const gauss=()=>Math.sqrt(-2*Math.log(1-rnd()))*Math.cos(6.2832*rnd());
+const TYPES=[['Videos','#f0447a',['mp4','mkv','mov']],['Bilder','#ffb31a',['jpg','raw','png']],['Spiele','#4f7dff',['pak','bin','vpk']],
+ ['Code','#1fc7a4',['js','rs','dll']],['Dokumente','#b56cf0',['pdf','docx','zip']],['System','#a3b1bb',['sys','dat','log']]];
+const COL=TYPES.map(t=>hex(t[1]));
+const SPEC=[
+ ['Benutzer',[['Videos',118,[9,0,0,0,1,0],.3,['Urlaub','Aufnahmen','Schnitt','Alte Handyvideos']],['Bilder',64,[1,9,0,0,0,0],.4,['2023','2024','2025','2026','Screenshots']],
+  ['Downloads',47,[2,1,1,1,5,0],.6,['Installer','Archive','Sonstiges']],['AppData',71,[0,1,0,3,1,5],.7,['Local','Roaming','Cache','Temp','Browser']],
+  ['Dokumente',18,[0,1,0,0,9,0],.5,['Studium','Rechnungen','Scans']],['Projekte',39,[0,0,0,9,1,0],.8,['node_modules','target','assets','build','docs']]]],
+ ['Spiele',[['Sternenhafen',96,[1,0,9,0,0,0],.5,['content','movies','shaders']],['Rallye Nord',58,[0,0,9,1,0,0],.3,['tracks','cars','audio']],
+  ['Burgbauer',27,[0,1,9,0,0,0],.6,['maps','textures','saves']],['Tiefsee',41,[2,0,8,0,0,0],.7,['world','cutscenes','mods']]]],
+ ['Programme',[['Videoschnitt',19,[1,1,0,7,1,1],.5,['bin','plugins','presets']],['Entwicklung',23,[0,0,0,9,1,1],.6,['sdk','lib','tools']],
+  ['Büro',8,[0,1,0,5,4,1],.4,['shared','templates']],['Musik',11,[0,0,0,6,2,2],.4,['samples','plugins']]]],
+ ['Windows',[['WinSxS',14,[0,0,0,2,0,9],.2,['amd64','x86','Backup']],['System32',12,[0,0,0,3,0,8],.3,['drivers','DriverStore','config']],
+  ['Installer',9,[0,0,0,2,4,5],.4,['Patches','Cache']],['Temp',5,[0,0,0,1,1,8],.9,['logs','updates']]]],
+ ['ProgramData',[['Paketcache',13,[0,0,0,4,4,3],.5,['a4','c1','f9']],['Treiber',7,[0,0,0,2,1,8],.4,['grafik','audio']]]]];
+const nodes=[],files=[];
+function mk(name,parent){const n={id:nodes.length,name,parent,depth:parent?parent.depth+1:0,kids:[],files:[],size:0,got:0,by:[0,0,0,0,0,0],gotBy:[0,0,0,0,0,0],count:0};nodes.push(n);if(parent)parent.kids.push(n);return n}
+function fill(n,gb,mix,age){const c=20+Math.floor(rnd()*rnd()*330),w=Array.from({length:c},()=>Math.exp(gauss()*1.5)),s=w.reduce((a,b)=>a+b),m=mix.reduce((a,b)=>a+b);
+ for(const x of w.sort((a,b)=>b-a)){let r=rnd()*m,t=0;while((r-=mix[t])>0&&t<5)t++;
+  const f={node:n,size:x/s*gb,type:t,age:clamp(age+gauss()*.2,0,1),rank:n.files.length};n.files.push(f);files.push(f)}}
+function grow(n,gb,mix,age,names,left){const own=left?gb*(.08+rnd()*.2):gb;fill(n,own,mix,age);if(!left)return;
+ const w=names.map(()=>.15+rnd()**2),s=w.reduce((a,b)=>a+b);
+ names.forEach((nm,i)=>grow(mk(nm,n),(gb-own)*w[i]/s,mix,clamp(age+gauss()*.15,0,1),['Teil A','Teil B','Teil C','Teil D','Rest'].slice(0,2+Math.floor(rnd()*4)),left-1))}
+const root=mk('C:');for(const[a,subs]of SPEC){const p=mk(a,root);for(const[b,gb,mix,age,names]of subs)grow(mk(b,p),gb,mix,age,names,2)}
+for(const f of files)for(let n=f.node;n;n=n.parent){n.size+=f.size;n.by[f.type]+=f.size;n.count++}
+for(const n of nodes)n.kids.sort((a,b)=>b.size-a.size);
+const inside=(n,a)=>{while(n&&n.depth>a.depth)n=n.parent;return n===a};
+const fname=f=>f.name||(f.name=['aufnahme','foto','daten','modul','datei','system'][f.type]+'_'+(1000+(f.rank*7919+f.node.id*31)%9000)+'.'+TYPES[f.type][2][f.rank%3]);
+const fmt=g=>g>=10?Math.round(g).toLocaleString('de')+' GB':g>=1?g.toFixed(1).replace('.',',')+' GB':g>=.001||!g?Math.round(g*1000)+' MB':Math.max(1,Math.round(g*1e6))+' KB';
+const num=n=>n.toLocaleString('de');
+// Punkte: alle Dateien + je Ordner ein Sammelpunkt für zusammengefasste kleine Dateien
+const rests=nodes.filter(n=>n.files.length).map(n=>({node:n,rest:true,type:n.by.indexOf(Math.max(...n.by)),rank:0,age:.5,size:0}));
+const pts=files.concat(rests),N=pts.length;
+// ---------- Layouts: jede Ansicht liefert nur Positionen ----------
+const L={};
+const box=(a,b)=>({c:[0,1,2].map(i=>(a[i]+b[i])/2),h:[0,1,2].map(i=>(b[i]-a[i])/2)});
+function squarify(items,r,out){let x=r[0],z=r[1],w=r[2],d=r[3],i=0,sum=items.reduce((a,b)=>a+b.v,0);
+ while(i<items.length){const k=w*d/sum,side=Math.min(w,d);let row=[],rs=0,best=1e9;
+  while(i<items.length){const s=rs+items[i].v,T=s*k/side;let worst=0;for(const q of row.concat(items[i])){const l=q.v*k/T;worst=Math.max(worst,T/l,l/T)}
+   if(worst>best)break;best=worst;row.push(items[i++]);rs=s}
+  const T=rs*k/side;let o=0;for(const q of row){const l=q.v*k/T;out(q,w>=d?[x,z+o,T,l]:[x+o,z,l,T]);o+=l}
+  if(w>=d){x+=T;w-=T}else{z+=T;d-=T}sum-=rs}}
+function layBox(){const R=[],reg=[];(function rec(n,r,y,h){const p=n.depth?Math.min(r[2],r[3])*.03+.08:0;
+  const q=[r[0]+p,r[1]+p,r[2]-2*p,r[3]-2*p];R[n.id]=box([q[0],y,q[1]],[q[0]+q[2],y+h,q[1]+q[3]]);
+  const own=n.files.reduce((a,f)=>a+f.size,0),it=n.kids.map(k=>({n:k,v:k.size}));if(own)it.push({v:own});it.sort((a,b)=>b.v-a.v);
+  const e=Math.min(q[2],q[3])*.025;
+  squarify(it,[q[0]+e,q[1]+e,q[2]-2*e,q[3]-2*e],(o,s)=>o.n?rec(o.n,s,y+.25,h*.9):reg[n.id]=box([s[0],y+.3,s[1]],[s[0]+s[2],y+h*.86,s[1]+s[3]]))})(root,[-54,-37,108,74],-8,16);
+ return{bounds:R,anchor:n=>[R[n.id].c[0],R[n.id].c[1]+R[n.id].h[1],R[n.id].c[2]],
+  pos(p){const b=reg[p.node.id];if(p.rest)return b.c;const i=p.rank+1;return[.7549,.5698,.4302].map((g,k)=>b.c[k]+b.h[k]*.88*(2*((i*g)%1)-1))}}}
+function layCloud(){const tot=[0,0,0,0,0,0];files.forEach(f=>tot[f.type]+=f.size);
+ const C=[[-31,15],[1,24],[33,12],[25,-20],[-6,-9],[-35,-20]],rad=tot.map(g=>2.35*Math.cbrt(g));
+ const top=n=>{while(n.depth>2)n=n.parent;return n.id};const G=files.map(()=>[gauss(),gauss(),gauss()]);
+ const all={c:[0,1,0],h:[50,37,24]};
+ return{bounds:nodes.map(()=>all),types:C.map((c,t)=>[c[0],c[1]+rad[t]*1.12,0]),
+  pos(p,i){const t=p.type,a=top(p.node)*2.4,g=p.rest?[0,0,0]:G[i],r=rad[t];return[C[t][0]+Math.cos(a)*r*.52+g[0]*r*.19,C[t][1]+Math.sin(a)*r*.52+g[1]*r*.19,(.5-p.age)*42+g[2]*1.5]}}}
+// Jede Datei bekommt genau einen Platz im Baum: am Ast ihres Ordners, in dessen Krone oder in einem Ast darunter.
+// Ordner ohne eigene Dateien (z. B. der Stamm) bestehen so aus Dateien ihrer Unterordner.
+const host=[],along=[],turn=[],crown=[];(()=>{const mem=nodes.map(()=>[]);files.forEach((f,i)=>{let n=f.node;const u=rnd();const goal=u<.17?0:u<.36?1:u<.5?2:9;while(n.depth>goal)n=n.parent;host[i]=n;
+  crown[i]=n===f.node&&!n.kids.length&&rnd()<.5;if(!crown[i])mem[n.id].push(i)});
+ for(const m of mem){m.sort((a,b)=>files[a].type-files[b].type);m.forEach((i,k)=>{along[i]=((k+1)*.618034)%1;turn[i]=(k+.5)/m.length*6.28319})}})();
+function layTree(flat){const S=[],E=[],B=[],blob=[];const rad=n=>.105*Math.sqrt(n.size)+.05;
+ const nrm=v=>{const l=Math.hypot(...v);return v.map(x=>x/l)},cr=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+ function bound(n){const a=[1e9,1e9,1e9],b=[-1e9,-1e9,-1e9],r=blob[n.id]*1.05;for(let i=0;i<3;i++){a[i]=Math.min(S[n.id][i],E[n.id][i]-r);b[i]=Math.max(S[n.id][i],E[n.id][i]+r)}
+  for(const k of n.kids){const q=B[k.id];for(let i=0;i<3;i++){a[i]=Math.min(a[i],q.c[i]-q.h[i]);b[i]=Math.max(b[i],q.c[i]+q.h[i])}}B[n.id]=box(a,b)}
+ for(const n of nodes){const own=n.files.reduce((a,f)=>a+f.size,0);blob[n.id]=n.kids.length?.1:.4+.8*Math.cbrt(own)}
+ if(flat){const W=[];const wt=n=>W[n.id]=Math.max(n.kids.reduce((a,k)=>a+wt(k),0),.4+n.size**.45);wt(root);const RR=[0,19,37,52,63];
+  (function rec(n,a0,a1){const a=(a0+a1)/2,r=RR[n.depth];E[n.id]=[-Math.cos(a)*r*1.15,Math.sin(a)*r,0];S[n.id]=n.parent?E[n.parent.id]:[0,-16,0];
+   let x=a0;const s=n.kids.reduce((q,k)=>q+W[k.id],0);const order=n.kids.filter((_,i)=>i%2).reverse().concat(n.kids.filter((_,i)=>!(i%2)));
+   for(const k of order){const w=(a1-a0)*W[k.id]/s;rec(k,x,x+w);x+=w}bound(n)})(root,-.12,Math.PI+.12)}
+ else(function rec(n,s,d,len){S[n.id]=s;E[n.id]=s.map((v,i)=>v+d[i]*len);const u=nrm(cr(d,Math.abs(d[1])<.9?[0,1,0]:[1,0,0])),v=cr(d,u),c=n.kids.length;
+   n.kids.forEach((k,i)=>{const az=i*2.39996+n.id,ti=.42+.72*Math.sqrt((i+.5)/c),q=nrm([0,1,2].map(j=>d[j]*Math.cos(ti)+(u[j]*Math.cos(az)+v[j]*Math.sin(az))*Math.sin(ti)+(j==1?.16:0)));
+    const f=1-.32*i/c;rec(k,s.map((z,j)=>z+d[j]*len*f),q,len*(.62+.3*Math.sqrt(k.size/n.size)))});bound(n)})(root,[0,-30,0],[0,1,0],21);
+ const fr=nodes.map(n=>{const d=nrm(E[n.id].map((x,i)=>x-S[n.id][i])),u=nrm(cr(d,Math.abs(d[2])<.9?[0,0,1]:[1,0,0]));return{u,v:cr(d,u)}});
+ return{bounds:B,anchor:n=>E[n.id],pos(p,i){const n=p.rest?p.node:host[i],e=E[n.id],s=S[n.id];if(p.rest)return e;
+  if(crown[i]){const r=blob[n.id],k=p.rank+.5,z=1-2*k/n.files.length,a=k*2.39996,q=Math.sqrt(1-z*z),R=r*Math.cbrt((k*.7549)%1*.9+.1);return[e[0]+R*q*Math.cos(a),e[1]+R*z,e[2]+R*q*Math.sin(a)*(flat?.3:1)]}
+  const f=along[i],a=turn[i]+f*2.6+n.id,g=rad(n)*(1-.32*f)*(n===root?1+.9*(1-f)**5:1)*(.86+.14*((i*.7549)%1)),{u,v}=fr[n.id],c=Math.cos(a)*g,d=Math.sin(a)*g;
+  return[0,1,2].map(j=>s[j]+(e[j]-s[j])*f+u[j]*c+v[j]*d)}}}
+L.box=layBox();L.cloud=layCloud();L.tree3=layTree(false);L.tree2=layTree(true);
+// ---------- WebGL ----------
+const cv=$('#c'),gl=cv.getContext('webgl2',{antialias:true});
+if(!gl){$('#sub').textContent='Dieser Browser unterstützt WebGL 2 nicht. Öffne den Prototyp in Edge, Chrome oder Firefox.';throw Error('kein WebGL2')}
+const BG=[0,0,0];
+function prog(v,f){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){const h=gl.createShader(t);gl.shaderSource(h,'#version 300 es\nprecision highp float;'+s);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(h));gl.attachShader(p,h)}
+ gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));const u={};for(let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++){const n=gl.getActiveUniform(p,i).name;u[n]=gl.getUniformLocation(p,n)}return{p,u}}
+const P=prog(`in vec4 aA,aB;in vec2 aV,aM;in vec3 aC;uniform mat4 uM;uniform float uT,uD,uPx,uPass,uR;out vec3 vC;out float vA;
+void main(){float t=clamp((uT-aM.x)/uD,0.,1.);float e=t*t*(3.-2.*t);vec3 p=mix(aA.xyz,aB.xyz,e);float s=aM.y;
+ p+=vec3(sin(s*6.28),cos(s*17.),sin(s*31.))*sin(3.14159*e)*.13*distance(aA.xyz,aB.xyz);
+ float z=mix(aA.w,aB.w,e),v=mix(aV.x,aV.y,e);gl_Position=uM*vec4(p,1.);bool dim=v<.5;
+ if(z<.004||dim!=(uPass>.5))gl_Position=vec4(2.,2.,2.,1.);
+ gl_PointSize=clamp(z*uPx/gl_Position.w,1.7*uR,34.*uR)*(dim?.75:1.);vC=aC;vA=dim?.2:1.;}`,
+`in vec3 vC;in float vA;out vec4 o;void main(){vec2 q=gl_PointCoord*2.-1.;float r=dot(q,q);if(r>1.)discard;float l=.86+.24*(-q.y*.6-q.x*.4)*(1.-r*.3);o=vec4(vC*l,vA);}`);
+const Q=prog(`in vec3 aP,aO,aH;in float aL;uniform mat4 uM;uniform float uG;out float vL;void main(){vec3 p=aO+aP*aH;p.y=mix(aO.y-aH.y,p.y,uG);gl_Position=uM*vec4(p,1.);vL=aL;}`,
+`in float vL;uniform float uK;uniform vec3 uC;out vec4 o;void main(){o=vec4(uC,vL*uK);}`);
+const buf=(d,u)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,d,u||gl.DYNAMIC_DRAW);return b};
+const put=(b,d)=>{gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferSubData(gl.ARRAY_BUFFER,0,d)};
+function vao(pr,list){const v=gl.createVertexArray();gl.bindVertexArray(v);for(const[n,b,s,div]of list){const l=gl.getAttribLocation(pr.p,n);gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,s,gl.FLOAT,false,0,0);if(div)gl.vertexAttribDivisor(l,1)}gl.bindVertexArray(null);return v}
+const A=new Float32Array(N*4),B=new Float32Array(N*4),V=new Float32Array(N*2),M=new Float32Array(N*2),CC=new Float32Array(N*3);
+pts.forEach((p,i)=>{CC.set(COL[p.type],i*3);M[i*2+1]=rnd()});
+const bA=buf(A),bB=buf(B),bV=buf(V),bM=buf(M),vP=vao(P,[['aA',bA,4],['aB',bB,4],['aV',bV,2],['aM',bM,2],['aC',buf(CC),3]]);
+const NN=nodes.length,flatA=(f,k)=>{const a=new Float32Array(NN*k);nodes.forEach((n,i)=>a.set(f(n),i*k));return a};
+const lit=new Float32Array(NN),litGoal=new Float32Array(NN),bL=buf(lit);
+const bO=buf(flatA(n=>L.box.bounds[n.id].c,3)),bH=buf(flatA(n=>L.box.bounds[n.id].h,3));
+const cor=[];for(let i=0;i<8;i++)cor.push([i&1?1:-1,i&2?1:-1,i&4?1:-1]);
+const ed=[];for(let i=0;i<8;i++)for(const b of[1,2,4])if(!(i&b))ed.push(...cor[i],...cor[i|b]);
+const fc=[-1,-1,-1,1,-1,-1,1,-1,1,-1,-1,-1,1,-1,1,-1,-1,1];// nur Boden füllen
+const vE=vao(Q,[['aP',buf(new Float32Array(ed)),3],['aO',bO,3,1],['aH',bH,3,1],['aL',bL,1,1]]),vF=vao(Q,[['aP',buf(new Float32Array(fc)),3],['aO',bO,3,1],['aH',bH,3,1],['aL',bL,1,1]]);
+// ---------- Zustand ----------
+let view='box',dim=3,focus=root,only=-1,t0=0,dur=1,scanning=false,scanIx=0,order=[],now=0,moveEnd=0;
+const amt={box:0};
+const key=()=>view=='tree'?'tree'+dim:view,lay=()=>L[key()];
+const cam={t:[0,0,0],span:50,yaw:.6,pitch:.6,fov:.66},goal={t:[0,0,0],span:50,yaw:.6,pitch:.6,fov:.66};
+const ease=(i)=>{const t=clamp((now-t0-M[i*2])/dur,0,1);return t*t*(3-2*t)};
+const tmp=[0,0,0,0,0];
+function cur(i){const e=ease(i),a=i*4,s=M[i*2+1];const dx=B[a]-A[a],dy=B[a+1]-A[a+1],dz=B[a+2]-A[a+2],k=Math.sin(3.14159*e)*.13*Math.hypot(dx,dy,dz);
+ tmp[0]=A[a]+dx*e+Math.sin(s*6.28)*k;tmp[1]=A[a+1]+dy*e+Math.cos(s*17)*k;tmp[2]=A[a+2]+dz*e+Math.sin(s*31)*k;tmp[3]=A[a+3]+(B[a+3]-A[a+3])*e;tmp[4]=V[i*2]+(V[i*2+1]-V[i*2])*e;return tmp}
+const limit=n=>{if(view=='tree')return 1e9;if(!inside(n,focus))return 12;return focus!==root&&n.depth-focus.depth<=1?1e9:70};
+const up=y=>{const b=lay().bounds[0];return clamp((y-b.c[1]+b.h[1])/(2*b.h[1]),0,1)};
+function retarget(d,spread){for(let i=0;i<N;i++){const c=cur(i);A.set([c[0],c[1],c[2],c[3]],i*4);V[i*2]=c[4]}
+ const l=lay(),lim=nodes.map(limit),hid=nodes.map(()=>0);
+ for(const f of files)if(f.rank>=lim[f.node.id])hid[f.node.id]+=f.size;
+ const home=[];rests.forEach((r,i)=>{r.size=hid[r.node.id];home[r.node.id]=l.pos(r,files.length+i)});
+ for(let i=0;i<N;i++){const p=pts[i],gone=p.rest?!p.size:p.rank>=lim[p.node.id],q=gone&&view!='cloud'?home[p.node.id]:l.pos(p,i);
+  B[i*4]=q[0];B[i*4+1]=q[1];B[i*4+2]=q[2];B[i*4+3]=gone?0:(.13+.36*Math.cbrt(p.size))*(view=='box'?1.6:1);
+  V[i*2+1]=inside(p.node,focus)&&(only<0||only==p.type)?1:0;M[i*2]=spread*(view=='tree'?up(q[1])*.85+M[i*2+1]*.15:M[i*2+1])}
+ t0=now;dur=d;moveEnd=now+d+spread;put(bA,A);put(bB,B);put(bV,V);put(bM,M);
+ for(const n of nodes){const r=n.depth-focus.depth,ins=inside(n,focus);litGoal[n.id]=ins?(r==0?.75:r==1?1:r==2?.42:.1):inside(focus,n)?.35:.1}}
+const D=()=>calm?.01:1.25,SP=()=>calm?0:.55;
+function basis(y,p){return{r:[Math.cos(y),0,-Math.sin(y)],f:[-Math.sin(y)*Math.cos(p),-Math.sin(p),-Math.cos(y)*Math.cos(p)],u:[-Math.sin(y)*Math.sin(p),Math.cos(p),-Math.cos(y)*Math.sin(p)]}}
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+function frame(turn){const b=lay().bounds[focus.id];if(turn){if(dim==2){goal.yaw=0;goal.pitch=view=='box'?Math.PI/2:0;goal.fov=.03}
+  else{goal.fov=.66;goal.yaw=view=='box'?.5:view=='cloud'?.55:.5;goal.pitch=view=='box'?.72:view=='cloud'?.28:.16}}
+ const q=basis(goal.yaw,goal.pitch);let x=0,y=0;for(const c of cor){const v=c.map((s,i)=>s*b.h[i]);x=Math.max(x,Math.abs(dot(v,q.r)));y=Math.max(y,Math.abs(dot(v,q.u)))}
+ const H=cv.height/R,top=130/H,bot=75/H;goal.span=Math.max(y*1.06/(1-top-bot),x/(cv.width/cv.height)*1.14,.8);
+ goal.t=b.c.map((v,i)=>v+q.u[i]*goal.span*(top-bot))}
+function setView(v,d){view=v;dim=d;frame(true);if(scanning)endScan();retarget(D(),view=='tree'?SP()*2.2:SP());ui()}
+function setFocus(n,keep){if(!n||n===focus)return;focus=n;if(scanning)endScan();if(!keep)frame();retarget(calm?.01:.8,calm?0:.25);ui()}
+function scan(){focus=root;only=-1;for(const n of nodes){n.got=0;n.gotBy.fill(0)}frame(true);retarget(1,0);const q=basis(goal.yaw,goal.pitch),b=lay().bounds[0],s=goal.span,len=calm?.05:7;
+ const ord=nodes.map(()=>rnd());// mehrere Ordner werden gleichzeitig gelesen
+ const v=q.u.map((x,i)=>x*.36-q.f[i]*.93),tr=view=='tree',c=tr?[0,b.c[1]-b.h[1]-1,0]:goal.t.map((x,i)=>x+q.u[i]*s*.98);
+ for(let i=0;i<N;i++){const p=pts[i],o=clamp((tr?up(B[i*4+1])**1.3:ord[p.node.id])*.93+rnd()*.07,0,1),R=s*(.62-.42*o)+(p.rest?0:rnd()*.6),a=rnd()*6.2832;
+  if(p.rest){A.set(B.subarray(i*4,i*4+3),i*4);A[i*4+3]=0}
+  else A.set([0,1,2].map(j=>c[j]+q.r[j]*Math.cos(a)*R+v[j]*Math.sin(a)*R).concat(Math.max(.2,.13+.3*Math.cbrt(p.size))),i*4);
+  V[i*2]=1;M[i*2]=.5*(len>1)+o*len}
+ dur=calm?.01:1.1;t0=now;moveEnd=now+len+dur+.5;put(bA,A);put(bV,V);put(bM,M);
+ order=files.map((f,i)=>i).sort((x,y)=>M[x*2]-M[y*2]);scanIx=0;scanning=true;
+ goal.t=goal.t.map((x,i)=>x+q.u[i]*s*(tr?-.12:.36));goal.span=s*(tr?1.2:1.4);cam.t=[...goal.t];cam.span=goal.span;cam.yaw=goal.yaw-.35*(dim==3);cam.pitch=goal.pitch;ui()}
+function count(f){for(let n=f.node;n;n=n.parent){n.got+=f.size;n.gotBy[f.type]+=f.size}}
+function endScan(){while(scanIx<order.length)count(files[order[scanIx++]]);scanning=false}
+// ---------- Oberfläche ----------
+const NOTE={box:'Gleich hohe Boxen: Je mehr Fläche ein Ordner hat, desto mehr Platz belegt er.',cloud:'Jeder Haufen ist ein Dateityp. Vorne liegen neue Dateien, hinten alte.',tree:'Stamm und Äste bestehen aus den Dateien selbst. Je dicker ein Ast, desto mehr Platz belegt der Ordner.'};
+const rows=Array.from({length:13},()=>{const b=document.createElement('button');b.className='row';b.innerHTML='<span class="t"><span class="n"></span><span class="s"></span></span><span class="b"></span>';b.onclick=()=>b.node&&setFocus(b.node);$('#list').append(b);return b});
+TYPES.forEach(([n,c],i)=>{const b=document.createElement('button');b.innerHTML=`<i style="background:${c}"></i>${n}`;b.onclick=()=>{only=only==i?-1:i;if(scanning){endScan();frame()}retarget(calm?.01:.4,0);ui()};$('#types div').append(b)});
+function ui(){const path=[];for(let n=focus;n;n=n.parent)path.unshift(n);$('#crumbs').replaceChildren(...path.map(n=>{const b=document.createElement('button');b.textContent=n.name;b.onclick=()=>n===focus?frame():setFocus(n);return b}));
+ document.querySelectorAll('#views button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.v==view));document.querySelectorAll('#dims button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.d==dim));
+ document.querySelectorAll('#types button').forEach((b,i)=>b.setAttribute('aria-pressed',i==only));nums()}
+function nums(){$('#total').textContent=fmt(focus.got);$('#sub').textContent=scanning?`Scan läuft, ${num(scanIx)} Dateien gefunden. Größen sind vorläufig.`:`${num(focus.count)} Dateien. ${NOTE[view]}`;
+ let it=focus.kids.map(n=>({node:n,name:n.name,v:n.got,by:n.gotBy}));
+ if(it.length){const own=focus.files.reduce((a,f)=>a+f.size,0);if(own&&!scanning){const by=[0,0,0,0,0,0];focus.files.forEach(f=>by[f.type]+=f.size);it.push({name:`${num(focus.files.length)} Dateien direkt hier`,v:own,by})}}
+ else it=focus.files.slice(0,12).map(f=>({name:fname(f),v:f.size,by:TYPES.map((_,t)=>t==f.type?f.size:0)}));
+ $('#ltitle').textContent=focus.kids.length?'Größte Ordner':'Größte Dateien';it.sort((a,b)=>b.v-a.v);const mx=it[0].v||1;
+ rows.forEach((r,i)=>{const o=it[i];r.hidden=!o;if(!o)return;r.node=o.node;r.disabled=!o.node;r.querySelector('.n').textContent=o.name;r.querySelector('.s').textContent=fmt(o.v);
+  r.querySelector('.b').innerHTML=o.by.map((g,t)=>g?`<i style="width:${g/mx*100}%;background:${TYPES[t][1]}"></i>`:'').join('')})}
+$('#views').onclick=e=>{const b=e.target.closest('button');if(b)setView(b.dataset.v,dim)};
+$('#dims').onclick=e=>{const b=e.target.closest('button');if(b)setView(view,+b.dataset.d)};
+$('#rescan').onclick=scan;
+addEventListener('keydown',e=>{if(e.key=='Escape'||e.key=='Backspace')setFocus(focus.parent)});
+// ---------- Kamera und Maus ----------
+const mvp=new Float32Array(16);let px=1,R=1;
+function matrix(){const q=basis(cam.yaw,cam.pitch),tn=Math.tan(cam.fov/2),d=cam.span/tn,eye=cam.t.map((x,i)=>x-q.f[i]*d),as=cv.width/cv.height,n=Math.max(d*.04,d-260),f=d+260;
+ const X=1/tn/as,Y=1/tn,Z=(f+n)/(n-f),W=2*f*n/(n-f),ex=dot(q.r,eye),ey=dot(q.u,eye),ez=dot(q.f,eye);
+ for(let i=0;i<3;i++){mvp[i*4]=q.r[i]*X;mvp[i*4+1]=q.u[i]*Y;mvp[i*4+2]=-q.f[i]*Z;mvp[i*4+3]=q.f[i]}
+ mvp[12]=-ex*X;mvp[13]=-ey*Y;mvp[14]=ez*Z+W;mvp[15]=-ez;px=cv.height/2/tn}
+const scr=[0,0,0];function proj(x,y,z){const w=mvp[3]*x+mvp[7]*y+mvp[11]*z+mvp[15];scr[0]=((mvp[0]*x+mvp[4]*y+mvp[8]*z+mvp[12])/w+1)/2*cv.width/R;scr[1]=(1-(mvp[1]*x+mvp[5]*y+mvp[9]*z+mvp[13])/w)/2*cv.height/R;scr[2]=w;return scr}
+function pick(x,y){let best=-1,bs=1e9;for(let i=0;i<N;i++){const c=cur(i);if(c[3]<.004||c[4]<.5)continue;const s=proj(c[0],c[1],c[2]);if(s[2]<=0)continue;const r=Math.max(5,clamp(c[3]*px/s[2],1.7*R,34*R)/R/2+2),d=Math.hypot(s[0]-x,s[1]-y);if(d<r&&s[2]+d*.01<bs){bs=s[2]+d*.01;best=i}}return best}
+let drag=null,hover=null,moved=0;const ptr=new Map();let pinch=0;
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);ptr.set(e.pointerId,e);drag=[e.clientX,e.clientY,e.button==2||e.shiftKey||dim==2];moved=0;pinch=0;cv.classList.add('drag')};
+cv.onpointermove=e=>{const r=cv.getBoundingClientRect();hover=[e.clientX-r.left,e.clientY-r.top];if(!drag)return;ptr.set(e.pointerId,e);
+ if(ptr.size>1){const[a,b]=[...ptr.values()],d=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(pinch)zoom(pinch/d,hover);pinch=d;moved=99;return}
+ const dx=e.clientX-drag[0],dy=e.clientY-drag[1];drag[0]=e.clientX;drag[1]=e.clientY;moved+=Math.abs(dx)+Math.abs(dy);if(moved<4)return;
+ if(drag[2]){const k=2*cam.span/r.height,q=basis(cam.yaw,cam.pitch);for(let i=0;i<3;i++){const m=(-q.r[i]*dx+q.u[i]*dy)*k;goal.t[i]+=m;cam.t[i]+=m}}
+ else{goal.yaw-=dx*.006;goal.pitch=clamp(goal.pitch+dy*.006,-.3,1.55)}};
+cv.onpointerup=cv.onpointercancel=e=>{ptr.delete(e.pointerId);if(!ptr.size){drag=null;cv.classList.remove('drag')}if(e.type=='pointerup'&&e.button==0&&moved<4&&!scanning){const i=pick(...hover);if(i>=0){let n=pts[i].node;while(n.depth>focus.depth+1)n=n.parent;setFocus(n)}}};
+cv.onpointerleave=()=>hover=null;cv.oncontextmenu=e=>e.preventDefault();
+function radius(n){const b=lay().bounds[n.id],s=proj(...b.c);return[s[0],s[1],Math.max(...b.h)*px/R/s[2]]}
+function zoom(k,at){const ns=clamp(goal.span*k,.5,200),r=ns/goal.span,H=cv.height/R,W=cv.width/R,q=basis(goal.yaw,goal.pitch),u=(at[0]-W/2)*2*goal.span/H*(1-r),v=-(at[1]-H/2)*2*goal.span/H*(1-r);
+ for(let i=0;i<3;i++)goal.t[i]+=q.r[i]*u+q.u[i]*v;goal.span=ns;
+ if(view=='cloud'||scanning)return;const m=Math.min(W,H);// Zoomstufe öffnet und schließt Ordner
+ if(k<1){let b=null,bd=1;for(const n of focus.kids){const[x,y,z]=radius(n),d=Math.hypot(x-at[0],y-at[1])/z;if(z>m*.42&&d<bd){bd=d;b=n}}if(b)setFocus(b,true)}
+ else if(focus.parent&&radius(focus.parent)[2]<m*.38)setFocus(focus.parent,true)}
+cv.addEventListener('wheel',e=>{e.preventDefault();zoom(Math.exp(clamp(e.deltaY,-120,120)*.0016),[e.offsetX,e.offsetY])},{passive:false});
+// ---------- Beschriftung ----------
+const lab=Array.from({length:14},()=>{const b=document.createElement('button');b.style.opacity=0;b.tabIndex=-1;b.append('',document.createElement('span'));b.onclick=()=>b.node&&setFocus(b.node);$('#labels').append(b);return b});
+function labels(){const l=lay();let it;const busy=now<moveEnd-.35&&!scanning;
+ if(view=='cloud'){it=TYPES.map((t,i)=>({name:t[0],v:focus.gotBy[i],p:l.types[i]})).filter(o=>o.v>.001);if(dim==3)it.push({name:'Neu',p:[0,-37,21],plain:1},{name:'Alt',p:[0,-37,-21],plain:1})}
+ else it=(focus.kids.length?focus.kids:[focus]).map(n=>({name:n.name,v:n.got,p:l.anchor(n),node:n===focus?null:n}));
+ const used=[],W=cv.width/R,H=cv.height/R;
+ lab.forEach((b,i)=>{const o=it[i];if(!o||busy||(!o.plain&&!o.v)){b.style.opacity=0;b.style.pointerEvents='none';return}
+  const txt=o.name+(o.plain?'':'  '+fmt(o.v));if(b.txt!=txt){b.txt=txt;b.firstChild.textContent=o.name+' ';b.lastChild.textContent=o.plain?'':fmt(o.v);b.w=b.offsetWidth}
+  b.node=o.node;b.className=o.plain?'plain':'';const s=proj(...o.p);if(view=='tree')s[0]+=(s[0]<W/2?-1:1)*(b.w/2+16);const x=s[0]-b.w/2,y=s[1]-13,ok=s[2]>0&&x>4&&x+b.w<W-4&&y>120&&y<H-90&&!used.some(u=>Math.abs(u[0]-s[0])<(u[2]+b.w)/2+3&&Math.abs(u[1]-y)<25);
+  if(ok)used.push([s[0],y,b.w]);b.style.opacity=ok?1:0;b.style.pointerEvents=ok&&o.node?'auto':'none';b.style.transform=`translate(${x}px,${y}px)`})}
+function tip(){const t=$('#tip'),i=hover&&!drag&&!scanning&&now>moveEnd?pick(...hover):-1;cv.classList.toggle('hit',i>=0);if(i<0){t.style.opacity=0;return}
+ const p=pts[i],path=[];for(let n=p.node;n;n=n.parent)path.unshift(n.name);const a=p.rest?`${num(p.node.files.length-limit(p.node))} kleinere Dateien`:fname(p);
+ t.innerHTML='<div></div><span></span>';t.firstChild.textContent=`${a}, ${fmt(p.size)}`;t.lastChild.textContent=path.join('\\');
+ t.style.opacity=1;t.style.transform=`translate(${Math.min(hover[0]+14,cv.width/R-t.offsetWidth-6)}px,${Math.max(6,hover[1]-t.offsetHeight-10)}px)`}
+// ---------- Schleife ----------
+function size(){R=Math.min(devicePixelRatio||1,2);const w=Math.round(cv.clientWidth*R),h=Math.round(cv.clientHeight*R);if(w&&h&&(cv.width!=w||cv.height!=h)){cv.width=w;cv.height=h;return true}}
+let last=0,lastUi=0;
+function tick(ms){const dt=Math.min(.05,ms/1000-last);last=ms/1000;now+=dt;
+ if(size()&&!scanning)frame();
+ const k=calm?1:1-Math.exp(-dt*(scanning?1.6:5));for(const p of['span','yaw','pitch','fov'])cam[p]+=(goal[p]-cam[p])*k;for(let i=0;i<3;i++)cam.t[i]+=(goal.t[i]-cam.t[i])*k;
+ if(scanning){while(scanIx<order.length&&now-t0>M[order[scanIx]*2]+dur*.9)count(files[order[scanIx++]]);
+  if(scanIx>=order.length){scanning=false;frame();ui()}else if(ms-lastUi>110){lastUi=ms;nums()}}
+ for(const v in amt){const g=v==key()?1:0;amt[v]=calm?g:clamp(amt[v]+(g?1:-1)*dt*(g?1.1:2.2),0,1)}
+ for(let i=0;i<NN;i++){const n=nodes[i],q=n.size?n.got/n.size:0;lit[i]+=(litGoal[i]*(scanning?.25+.75*q:1)-lit[i])*k;}
+ put(bL,lit);matrix();
+ gl.viewport(0,0,cv.width,cv.height);gl.clearColor(...BG,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+ if(amt.box>.001){gl.depthMask(false);gl.useProgram(Q.p);gl.uniformMatrix4fv(Q.u.uM,false,mvp);gl.uniform1f(Q.u.uG,amt.box);
+  gl.uniform3f(Q.u.uC,1,1,1);gl.uniform1f(Q.u.uK,.035*amt.box);gl.bindVertexArray(vF);gl.drawArraysInstanced(gl.TRIANGLES,0,6,NN);
+  gl.uniform3f(Q.u.uC,.72,.72,.72);gl.uniform1f(Q.u.uK,.75*amt.box);gl.bindVertexArray(vE);gl.drawArraysInstanced(gl.LINES,0,24,NN);gl.depthMask(true)}
+ gl.useProgram(P.p);gl.uniformMatrix4fv(P.u.uM,false,mvp);gl.uniform1f(P.u.uT,now-t0);gl.uniform1f(P.u.uD,dur);gl.uniform1f(P.u.uPx,px);gl.uniform1f(P.u.uR,R);gl.bindVertexArray(vP);
+ gl.uniform1f(P.u.uPass,0);gl.drawArrays(gl.POINTS,0,N);gl.depthMask(false);gl.uniform1f(P.u.uPass,1);gl.drawArrays(gl.POINTS,0,N);gl.depthMask(true);
+ labels();tip();requestAnimationFrame(tick)}
+size();scan();requestAnimationFrame(ms=>{last=ms/1000;tick(ms)});
+</script>
+</body>
+</html>
