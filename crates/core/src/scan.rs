@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
 use crate::queue::{Job, JobQueue};
-use crate::tree::Tree;
+use crate::tree::{NodeId, Tree};
 use crate::win::DirReader;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -91,12 +91,13 @@ impl std::error::Error for ScanError {}
 /// Scans everything below `root` and blocks until done or `cancel` is set.
 ///
 /// The calling thread owns the tree. `on_progress` runs on it after the first directory,
-/// then at most every 100 ms, and once at the end.
+/// then at most every 100 ms, and once at the end. The folder it returns is read first,
+/// together with everything below it.
 pub fn scan(
     root: &Path,
     options: &ScanOptions,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(&Tree, &ScanStats),
+    on_progress: &mut dyn FnMut(&Tree, &ScanStats) -> Option<NodeId>,
 ) -> Result<ScanResult, ScanError> {
     let started = Instant::now();
     let full = normalize_root(root).map_err(ScanError::InvalidPath)?;
@@ -175,7 +176,8 @@ pub fn scan(
 
             if last_progress.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
                 stats.elapsed = started.elapsed();
-                on_progress(&tree, &stats);
+                let first = on_progress(&tree, &stats).filter(|&dir| dir != Tree::ROOT);
+                queue.prioritize(first.map(|dir| tree.path_units(dir)));
                 last_progress = Some(Instant::now());
             }
         }

@@ -16,7 +16,7 @@ fn scan_with(root: &Path, threads: usize) -> Result<ScanResult, ScanError> {
     let options = ScanOptions {
         threads: NonZeroUsize::new(threads).unwrap(),
     };
-    scan(root, &options, &AtomicBool::new(false), &mut |_, _| {})
+    scan(root, &options, &AtomicBool::new(false), &mut |_, _| None)
 }
 
 fn find(tree: &Tree, dir: NodeId, name: &str) -> NodeId {
@@ -125,7 +125,8 @@ fn cancel_returns_partial_result() {
         threads: NonZeroUsize::new(4).unwrap(),
     };
     let result = scan(tmp.path(), &options, &cancel, &mut |_, _| {
-        cancel.store(true, Ordering::Relaxed)
+        cancel.store(true, Ordering::Relaxed);
+        None
     })
     .unwrap();
     assert!(!result.stats.complete);
@@ -141,7 +142,7 @@ fn cancelled_before_start() {
         tmp.path(),
         &ScanOptions::default(),
         &AtomicBool::new(true),
-        &mut |_, _| {},
+        &mut |_, _| None,
     )
     .unwrap();
     assert!(!result.stats.complete);

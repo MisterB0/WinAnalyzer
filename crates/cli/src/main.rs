@@ -54,6 +54,7 @@ fn run(args: &Args) -> Result<String, winanalyzer_core::ScanError> {
             if show_progress {
                 progress(tree, stats);
             }
+            None
         },
     )?;
     Ok(report(&result, args))
