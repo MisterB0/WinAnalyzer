@@ -1,6 +1,6 @@
 //! The only module that talks to the Windows API, and the only one with `unsafe` code.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
@@ -19,16 +19,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetVolumeInformationW, OPEN_EXISTING,
 };
 
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+use windows_sys::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
+    SystemParametersInfoW,
 };
 
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
+use crate::guard::{Guard, Risk};
 
 const BUFFER_BYTES: usize = 64 * 1024;
 
@@ -256,6 +265,140 @@ pub fn animations_enabled() -> bool {
     ok == 0 || enabled != 0
 }
 
+/// What became of a request to delete something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deletion {
+    /// Nothing is left at the path.
+    Done,
+    /// Something is still there: the user said no, a file is in use, or rights are missing.
+    Incomplete,
+    /// Not even tried, see [`crate::Risk::Protected`].
+    Refused,
+}
+
+/// Moves a file or folder to the recycle bin, or deletes it for good.
+///
+/// Windows shows its own dialogs on top of `window` (0 for none): for progress, for
+/// administrator rights, and if something does not fit into the recycle bin. Blocks meanwhile.
+pub fn delete(path: &Path, permanently: bool, window: isize) -> Deletion {
+    let is_there = || path.symlink_metadata().is_ok();
+    if Guard::new().check(path) == Some(Risk::Protected) {
+        return Deletion::Refused;
+    }
+    if !is_there() {
+        return Deletion::Done;
+    }
+    if let Some(plain) = shell_path(path) {
+        // Two zeros end the list of paths.
+        let from: Vec<u16> = plain.into_iter().chain([0, 0]).collect();
+        let mut flags = FOF_NOCONFIRMATION
+            // Otherwise `page_files` would go along with `page.htm`.
+            | FOF_NO_CONNECTED_ELEMENTS;
+        if !permanently {
+            // Ask before anything is deleted for good that was meant for the bin.
+            flags |= FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
+        }
+        if window == 0 {
+            flags |= FOF_SILENT | FOF_NOERRORUI;
+        }
+        let mut operation = SHFILEOPSTRUCTW {
+            hwnd: window as HWND,
+            wFunc: FO_DELETE,
+            pFrom: from.as_ptr(),
+            fFlags: flags as u16,
+            ..Default::default()
+        };
+        with_com(|| {
+            // SAFETY: the structure is complete, and the list of paths ends with two zeros and
+            // outlives the call.
+            unsafe { SHFileOperationW(&mut operation) }
+        });
+    } else if permanently {
+        // The shell cannot handle long paths and odd names. These functions can, and they
+        // do not follow links either.
+        let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+        // What matters is what is left, see below.
+        let _ = if is_dir {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+        };
+    }
+    if is_there() {
+        Deletion::Incomplete
+    } else {
+        Deletion::Done
+    }
+}
+
+/// Opens a file, folder or link with the program that is responsible for it.
+pub fn open(target: &OsStr) -> bool {
+    let target: Vec<u16> = target.encode_wide().chain([0]).collect();
+    with_com(|| {
+        // SAFETY: the text is zero-terminated and outlives the call, the rest is optional.
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                ptr::null(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // By definition, everything above 32 is a success.
+        result as usize > 32
+    })
+}
+
+/// Whether a program is registered for links that start with `scheme`.
+pub fn opens_links(scheme: &str) -> bool {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, value) = (wide(scheme), wide("URL Protocol"));
+    // SAFETY: both texts are zero-terminated, and all results are optional.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    status == 0
+}
+
+/// The path without `\\?\` if the shell can deal with it.
+fn shell_path(path: &Path) -> Option<Vec<u16>> {
+    const MAX_PATH: usize = 260;
+    let text = path.to_str()?;
+    let plain = if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
+    };
+    // Dots and spaces at the end would be dropped, and another file would be deleted.
+    let is_odd = Path::new(&plain)
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(['.', ' ']));
+    let units: Vec<u16> = plain.encode_utf16().collect();
+    (!is_odd && units.len() < MAX_PATH - 1).then_some(units)
+}
+
+/// The shell wants COM to be ready on the thread that calls it.
+fn with_com<T>(work: impl FnOnce() -> T) -> T {
+    // SAFETY: has no preconditions. If COM was ready in another way, that is fine as well.
+    let ready = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let result = work();
+    if ready >= 0 {
+        // SAFETY: matches the successful call above.
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
 /// Shows an error message and waits until it is closed. For programs without a console.
 pub fn show_error(title: &str, message: &str) {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -310,13 +453,9 @@ impl Drop for Handle {
 }
 
 #[cfg(test)]
-#[path = "../tests/common/mod.rs"]
-mod common;
-
-#[cfg(test)]
 mod tests {
-    use super::common::{Locked, junction, verbatim};
     use super::*;
+    use crate::common::{Locked, junction, verbatim};
     use std::collections::HashSet;
     use std::fs;
     use std::time::UNIX_EPOCH;
@@ -462,6 +601,87 @@ mod tests {
         assert!(drive.total > drive.free && drive.free > 0);
         assert_eq!(read_drive(Path::new(r"C:\does\not\exist\")), None);
         prefers_german(); // must not crash, the answer depends on the computer
+    }
+
+    #[test]
+    fn deletes_for_good_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| verbatim(tmp.path()).join(name);
+        // Windows treats these two as one, unless told otherwise.
+        fs::write(at("page.htm"), "x").unwrap();
+        fs::create_dir(at("page_files")).unwrap();
+        fs::write(at("page_files").join("keep"), "x").unwrap();
+        assert_eq!(delete(&at("page.htm"), true, 0), Deletion::Done);
+        assert!(at("page_files").join("keep").exists());
+
+        // A link goes, its target stays.
+        fs::create_dir(at("folder")).unwrap();
+        junction(
+            &tmp.path().join("folder").join("link"),
+            &tmp.path().join("page_files"),
+        );
+        assert_eq!(delete(&at("folder"), true, 0), Deletion::Done);
+        assert!(!at("folder").exists());
+        assert!(at("page_files").join("keep").exists());
+
+        assert_eq!(delete(&at("was never there"), true, 0), Deletion::Done);
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn deletes_what_the_shell_cannot_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = verbatim(tmp.path());
+        fs::create_dir(root.join("dot")).unwrap();
+        let odd = PathBuf::from(format!("{}\\dot.", root.display()));
+        fs::create_dir(&odd).unwrap();
+        // The bin does not work for such names. Then nothing may happen at all.
+        assert_eq!(delete(&odd, false, 0), Deletion::Incomplete);
+        assert_eq!(delete(&odd, true, 0), Deletion::Done);
+        assert!(root.join("dot").exists());
+
+        let long = root.join("a".repeat(200)).join("b".repeat(200));
+        fs::create_dir_all(&long).unwrap();
+        fs::write(long.join("f"), "x").unwrap();
+        assert_eq!(delete(&long, true, 0), Deletion::Done);
+    }
+
+    #[test]
+    fn files_in_use_are_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("busy"), "x").unwrap();
+        let _open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(tmp.path().join("busy"))
+            .unwrap();
+        let path = verbatim(tmp.path()).join("busy");
+        assert_eq!(delete(&path, true, 0), Deletion::Incomplete);
+    }
+
+    #[test]
+    fn protected_folders_are_refused() {
+        // An empty folder name of our own would do no harm, should this ever fail.
+        let windows = std::env::var("SystemRoot").unwrap();
+        let path = PathBuf::from(windows).join("winanalyzer-does-not-exist");
+        assert_eq!(delete(&path, true, 0), Deletion::Refused);
+    }
+
+    /// Leaves a tiny file in the recycle bin, so it only runs on request.
+    #[test]
+    #[ignore = "uses the real recycle bin"]
+    fn moves_to_the_recycle_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = verbatim(tmp.path()).join("winanalyzer-test.txt");
+        fs::write(&path, "x").unwrap();
+        assert_eq!(delete(&path, false, 0), Deletion::Done);
+    }
+
+    #[test]
+    fn link_types() {
+        assert!(opens_links("https") && !opens_links("winanalyzer-does-not-exist"));
+        assert!(!open(OsStr::new(r"C:\does\not\exist.winanalyzer")));
     }
 
     #[test]

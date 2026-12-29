@@ -7,6 +7,7 @@ mod branches;
 mod cloud;
 mod detail;
 mod file_type;
+mod guard;
 mod layout;
 mod queue;
 mod scan;
@@ -21,10 +22,16 @@ pub use boxes::layout_boxes;
 pub use branches::layout_tree;
 pub use cloud::layout_cloud;
 pub use file_type::FileType;
+pub use guard::{Guard, Risk};
 pub use scan::{ScanError, ScanOptions, ScanResult, ScanStats, normalize_root, scan};
 pub use scene::{LabelText, PointKey, Scene, SceneBox, SceneLabel, ScenePoint, View, ViewOptions};
 pub use search::{SearchResult, search};
 pub use tree::{DirTotals, NodeId, Tree};
 pub use win::{
-    Drive, animations_enabled, drives, prefers_german, read_drive, show_error, volume_used,
+    Deletion, Drive, animations_enabled, delete, drives, open, opens_links, prefers_german,
+    read_drive, show_error, volume_used,
 };
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;

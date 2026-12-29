@@ -1,5 +1,6 @@
 //! The scanned file system: flat arrays indexed by [`NodeId`], with totals per directory.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,22 @@ impl DirTotals {
     }
 }
 
+impl DirTotals {
+    fn subtract(&mut self, other: &DirTotals) {
+        self.logical -= other.logical;
+        self.allocated -= other.allocated;
+        self.files -= other.files;
+        self.dirs -= other.dirs;
+        for (sum, value) in self
+            .allocated_by_type
+            .iter_mut()
+            .zip(other.allocated_by_type)
+        {
+            *sum -= value;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Dir {
     first_child: u32,
@@ -69,6 +86,8 @@ pub struct Tree {
     modified: Vec<u32>,
     dir_slots: Vec<u32>,
     dirs: Vec<Dir>,
+    /// Deleted by the user. Few, so looking them up is cheaper than a field for every node.
+    removed: HashSet<u32>,
 }
 
 impl Tree {
@@ -123,12 +142,53 @@ impl Tree {
         let range = self
             .dir(dir)
             .map_or(0..0, |d| d.first_child..d.first_child + d.child_count);
-        range.map(NodeId)
+        range
+            .map(NodeId)
+            .filter(|id| self.removed.is_empty() || !self.removed.contains(&id.0))
     }
 
     /// All nodes in the order they were found, starting with the root.
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + use<> {
         (0..to_u32(self.parents.len())).map(NodeId)
+    }
+
+    /// Takes a file or folder with all its contents out of the tree and all totals. The root
+    /// stays. Only for finished scans: folders that are still being read would come back.
+    pub fn remove(&mut self, id: NodeId) {
+        if id == Tree::ROOT || self.is_removed(id) {
+            return;
+        }
+        let gone = self.dir(id).map_or_else(
+            || {
+                let mut gone = DirTotals::default();
+                if self.kind(id) == EntryKind::File {
+                    gone.files = 1;
+                    gone.logical = self.logical(id);
+                    gone.allocated = self.allocated(id);
+                    gone.allocated_by_type[self.file_type(id) as usize] = gone.allocated;
+                }
+                gone
+            },
+            |dir| {
+                let mut gone = dir.totals.clone();
+                gone.dirs += 1;
+                gone
+            },
+        );
+        let mut ancestor = self.parent(id);
+        while let Some(dir) = ancestor {
+            let slot = self.dir_slots[dir.index()] as usize;
+            self.dirs[slot].totals.subtract(&gone);
+            ancestor = self.parent(dir);
+        }
+        self.removed.insert(id.0);
+    }
+
+    /// Whether the node or a folder around it was removed.
+    pub fn is_removed(&self, id: NodeId) -> bool {
+        !self.removed.is_empty()
+            && std::iter::successors(Some(id), |&id| self.parent(id))
+                .any(|id| self.removed.contains(&id.0))
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
@@ -342,6 +402,40 @@ mod tests {
         }
         assert_eq!(checked, 7);
         assert_eq!(t.allocated(Tree::ROOT), 3 * 12 + 2 * 2);
+    }
+
+    #[test]
+    fn removed_nodes_leave_all_totals() {
+        let build = |with_a: bool| {
+            let mut t = new_tree();
+            let mut entries = vec![("b", Dir, 0, 0), ("x.mp4", File, 10, 16), ("l", Link, 0, 0)];
+            if with_a {
+                entries.push(("a", Dir, 0, 0));
+            }
+            t.insert(Tree::ROOT, &batch(&entries));
+            if with_a {
+                let a = find(&t, Tree::ROOT, "a");
+                t.insert(a, &batch(&[("inner", Dir, 0, 0), ("y.zip", File, 5, 8)]));
+                let inner = find(&t, a, "inner");
+                t.insert(inner, &batch(&[("z.mp4", File, 7, 32)]));
+            }
+            t
+        };
+        let mut t = build(true);
+        let a = find(&t, Tree::ROOT, "a");
+        let z = t.children(find(&t, a, "inner")).next().unwrap();
+        t.remove(z);
+        assert_eq!(t.totals(a).unwrap().allocated, 8);
+        t.remove(a);
+        t.remove(a);
+        assert_eq!(t.totals(Tree::ROOT), build(false).totals(Tree::ROOT));
+        assert!(t.children(Tree::ROOT).all(|c| c != a));
+        assert!(t.is_removed(z) && t.is_removed(a) && !t.is_removed(Tree::ROOT));
+        t.remove(find(&t, Tree::ROOT, "x.mp4"));
+        t.remove(find(&t, Tree::ROOT, "l"));
+        assert_eq!(t.allocated(Tree::ROOT), 0);
+        t.remove(Tree::ROOT);
+        assert_eq!(t.children(Tree::ROOT).count(), 1);
     }
 
     #[test]

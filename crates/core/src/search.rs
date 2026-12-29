@@ -33,7 +33,7 @@ pub fn search(tree: &Tree, text: &str, limit: usize) -> SearchResult {
                     .zip(&name[i + 1..])
                     .all(|(&want, &unit)| fold(unit) == want)
         });
-        if found {
+        if found && !tree.is_removed(id) {
             total += 1;
             largest.push((Reverse(tree.allocated(id)), id));
             if largest.len() > limit {
@@ -144,6 +144,13 @@ mod tests {
             assert_eq!(names(&sample(), text, 5), (vec![], 0));
         }
         assert_eq!(names(&sample(), " mp4 ", 5).1, 1);
+    }
+
+    #[test]
+    fn removed_files_are_not_found() {
+        let mut tree = sample();
+        tree.remove(NodeId::first_child_of_root());
+        assert_eq!(names(&tree, "film", 9).0, ["b.film", "link film"]);
     }
 
     #[test]
