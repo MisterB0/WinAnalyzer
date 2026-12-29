@@ -19,8 +19,12 @@ use crate::win::DirReader;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
+/// More threads than this only cost memory.
+const MAX_THREADS: usize = 256;
+
 #[derive(Clone, Debug)]
 pub struct ScanOptions {
+    /// Number of reader threads. Values above 256 are treated as 256.
     pub threads: NonZeroUsize,
 }
 
@@ -60,6 +64,8 @@ pub enum ScanError {
     NotADirectory(PathBuf),
     RootUnreadable(PathBuf, ReadStatus),
     InvalidPath(io::Error),
+    /// Windows refused to start even one reader thread.
+    NoThreads(io::Error),
 }
 
 impl fmt::Display for ScanError {
@@ -75,6 +81,7 @@ impl fmt::Display for ScanError {
             }
             ScanError::RootUnreadable(path, _) => write!(f, "cannot read {}", path.display()),
             ScanError::InvalidPath(error) => write!(f, "invalid path: {error}"),
+            ScanError::NoThreads(error) => write!(f, "cannot start reader threads: {error}"),
         }
     }
 }
@@ -111,28 +118,32 @@ pub fn scan(
     }]);
 
     thread::scope(|scope| {
-        let (sender, receiver) = mpsc::sync_channel(options.threads.get() * 4);
-        let workers: Vec<_> = (0..options.threads.get())
-            .map(|_| {
-                let sender = sender.clone();
-                let queue = &queue;
-                scope.spawn(move || {
-                    let mut reader = DirReader::new();
-                    while let Some(job) = queue.pop() {
-                        let mut batch = DirBatch::new();
-                        reader.read(&job.path, &mut batch);
-                        if sender.send((job, batch)).is_err() {
-                            break;
-                        }
-                    }
-                })
-            })
-            .collect();
-
-        // On every way out of this closure, `close` runs and the receiver is dropped before
-        // the scope joins the workers, so none of them can stay blocked.
+        // Created before the first worker: on every way out of this closure the queue closes
+        // and the receiver is dropped before the scope joins, so no worker can stay blocked.
         let _close = CloseOnDrop(&queue);
-        let receiver = receiver;
+        let threads = options.threads.get().min(MAX_THREADS);
+        let (sender, receiver) = mpsc::sync_channel(threads * 4);
+        let mut workers = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let sender = sender.clone();
+            let queue = &queue;
+            let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                let mut reader = DirReader::new();
+                while let Some(job) = queue.pop() {
+                    let mut batch = DirBatch::new();
+                    reader.read(&job.path, &mut batch);
+                    if sender.send((job, batch)).is_err() {
+                        break;
+                    }
+                }
+            });
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(error) if workers.is_empty() => return Err(ScanError::NoThreads(error)),
+                // Fewer threads are slower, but the result is the same.
+                Err(_) => break,
+            }
+        }
 
         let mut outstanding = 1usize;
         let mut last_progress: Option<Instant> = None;

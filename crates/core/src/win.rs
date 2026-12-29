@@ -307,6 +307,25 @@ mod tests {
     }
 
     #[test]
+    fn only_name_surrogates_are_links() {
+        let kind_of = |attributes, tag| {
+            kind(&FILE_ID_BOTH_DIR_INFO {
+                FileAttributes: attributes,
+                EaSize: tag,
+                ..Default::default()
+            })
+        };
+        const DIR: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const REPARSE: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+        assert_eq!(kind_of(DIR | REPARSE, 0xA000_0003), EntryKind::Link); // junction
+        assert_eq!(kind_of(REPARSE, 0xA000_000C), EntryKind::Link); // file symlink
+        assert_eq!(kind_of(DIR | REPARSE, 0x9000_001A), EntryKind::Dir); // OneDrive folder
+        assert_eq!(kind_of(REPARSE, 0x9000_001A), EntryKind::File); // online-only file
+        // Without the attribute, `EaSize` is a size and not a tag.
+        assert_eq!(kind_of(DIR, 0xA000_0003), EntryKind::Dir);
+    }
+
+    #[test]
     fn filetime_before_1970_is_zero() {
         assert_eq!(unix_seconds(0), 0);
         assert_eq!(unix_seconds(116_444_736_010_000_000), 1);

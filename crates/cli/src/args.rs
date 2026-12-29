@@ -11,7 +11,7 @@ Usage: winanalyzer <PATH> [OPTIONS]
 
 Options:
   --top N       Number of entries to list [default: 20]
-  --threads N   Number of reader threads [default: one per core, at most 16]
+  --threads N   Number of reader threads [default: one per core, at most 16; limit: 256]
   --logical     Show file sizes instead of the space occupied on disk
   --help        Show this help
   --version     Show the version";

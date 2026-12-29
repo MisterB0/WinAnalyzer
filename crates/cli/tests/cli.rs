@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use tempfile::tempdir;
 
@@ -70,5 +72,36 @@ fn closed_pipe() {
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn unavailable_threads_give_an_error_instead_of_hanging() {
+    let tmp = tempdir().unwrap();
+    let mut child = command(tmp.path(), &["--threads", "8"])
+        // No thread can get a stack this large, so every spawn fails.
+        .env("RUST_MIN_STACK", "40000000000000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("still running after 10 s");
+        }
+        sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot start"), "{stderr}");
+}
+
+#[test]
+fn absurd_thread_count_is_capped() {
+    let tmp = tempdir().unwrap();
+    let (output, _) = run(tmp.path(), &["--threads", "4611686018427387903"]);
     assert_eq!(output.status.code(), Some(0));
 }
