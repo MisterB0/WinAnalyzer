@@ -17,7 +17,7 @@ use crate::text;
 const SCENE_INTERVAL: Duration = Duration::from_secs(1);
 const INFO_INTERVAL: Duration = Duration::from_millis(200);
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_ROWS: usize = 9;
+const MAX_ROWS: usize = 7;
 const MAX_HITS: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
