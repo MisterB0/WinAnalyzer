@@ -1,6 +1,6 @@
 //! Orbiting camera with smooth motion. Works in `f64` so that deep zooming stays exact.
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 pub type Vec3 = [f64; 3];
 
@@ -160,9 +160,8 @@ impl Camera {
         }
     }
 
-    /// Zooms towards the spot of the scene under the pointer, which stays where it is.
-    pub fn zoom_at(&mut self, factor: f64, at: [f64; 2]) {
-        let spot = self.spot(at);
+    /// Zooms towards a place, which stays where it is on screen.
+    pub fn zoom_to(&mut self, factor: f64, spot: Vec3) {
         // Shrinking everything around a point does not change where that point appears.
         for (target, spot) in self.goal.target.iter_mut().zip(spot) {
             *target = spot + (*target - spot) * factor;
@@ -170,8 +169,8 @@ impl Camera {
         self.goal.span *= factor;
     }
 
-    /// Where the pointer meets the middle plane of the scene, `y = 0`.
-    pub fn spot(&self, at: [f64; 2]) -> Vec3 {
+    /// The place under the pointer, on a plane through `anchor`.
+    pub fn spot(&self, at: [f64; 2], anchor: Vec3, plane: Plane) -> Vec3 {
         let goal = &self.goal;
         let [right, up, forward] = goal.axes();
         let per_pixel = 2.0 * goal.span / self.size[1];
@@ -180,8 +179,13 @@ impl Camera {
         let beside: Vec3 = std::array::from_fn(|i| goal.target[i] + right[i] * dx + up[i] * dy);
         let distance = goal.distance();
         let eye: Vec3 = std::array::from_fn(|i| goal.target[i] - forward[i] * distance);
-        let steps = eye[1] / (eye[1] - beside[1]);
-        let spot = std::array::from_fn(|i| eye[i] + (beside[i] - eye[i]) * steps);
+        let ray: Vec3 = std::array::from_fn(|i| beside[i] - eye[i]);
+        let normal = match plane {
+            Plane::Floor => [0.0, 1.0, 0.0],
+            Plane::Facing => forward,
+        };
+        let steps = dot(std::array::from_fn(|i| anchor[i] - eye[i]), normal) / dot(ray, normal);
+        let spot = std::array::from_fn(|i| eye[i] + ray[i] * steps);
         let offset: Vec3 = std::array::from_fn(|i| spot[i] - goal.target[i]);
         // Looking along the plane, the pointer meets it far away or never.
         if steps > 0.0 && dot(offset, offset).sqrt() < goal.span * 10.0 {
@@ -189,6 +193,29 @@ impl Camera {
         } else {
             beside
         }
+    }
+
+    /// Keeps the picture while the world is replaced: what was around `from` is now around `to`.
+    pub fn rebase(&mut self, from: (Vec3, f64), to: (Vec3, f64)) {
+        let ratio = to.1 / from.1;
+        for pose in [&mut self.pose, &mut self.goal] {
+            for i in 0..3 {
+                pose.target[i] = to.0[i] + (pose.target[i] - from.0[i]) * ratio;
+            }
+            pose.span *= ratio;
+        }
+    }
+
+    /// Looks from the direction of `pose`, but keeps the place and the distance.
+    pub fn turn_to(&mut self, pose: Pose) {
+        // Take the short way around.
+        let turns = ((self.goal.yaw - pose.yaw) / TAU).round() * TAU;
+        self.pose.yaw -= turns;
+        self.goal = Pose {
+            target: self.goal.target,
+            span: self.goal.span,
+            ..pose
+        };
     }
 
     /// Makes a box fill the canvas, leaving out margins at the top and bottom.
@@ -206,6 +233,15 @@ impl Camera {
         self.goal.target =
             std::array::from_fn(|i| center[i] + up[i] * self.goal.span * (top - bottom));
     }
+}
+
+/// Where the pointer is looked up in depth.
+#[derive(Clone, Copy, Debug)]
+pub enum Plane {
+    /// Horizontal, for scenes that lie flat.
+    Floor,
+    /// Facing the viewer.
+    Facing,
 }
 
 /// Distance of the near plane, relative to the distance of the target.
@@ -249,7 +285,7 @@ mod tests {
             let mut c = camera(pose);
             let p = [4.5, 0.0, -3.0];
             let before = c.project(p).unwrap();
-            c.zoom_at(0.3, [before.x, before.y]);
+            c.zoom_to(0.3, c.spot([before.x, before.y], [0.0; 3], Plane::Floor));
             c.pose = c.goal;
             let after = c.project(p).unwrap();
             assert!((before.x - after.x).abs() < 1e-6 && (before.y - after.y).abs() < 1e-6);
@@ -259,15 +295,38 @@ mod tests {
 
     #[test]
     fn zooming_far_in_reaches_the_spot() {
-        let mut c = camera(Pose::SOLID);
         let p = [6.0, 0.0, 1.0];
-        for _ in 0..200 {
-            c.pose = c.goal;
-            let at = c.project(p).unwrap();
-            c.zoom_at(0.9, [at.x, at.y]);
+        for (plane, anchor) in [(Plane::Floor, [0.0; 3]), (Plane::Facing, p)] {
+            let mut c = camera(Pose::SOLID);
+            for _ in 0..200 {
+                c.pose = c.goal;
+                let at = c.project(p).unwrap();
+                c.zoom_to(0.9, c.spot([at.x, at.y], anchor, plane));
+            }
+            assert!(c.goal.span < 1e-8);
+            assert!((0..3).all(|i| (c.goal.target[i] - p[i]).abs() < 1e-6));
         }
-        assert!(c.goal.span < 1e-8);
-        assert!((0..3).all(|i| (c.goal.target[i] - p[i]).abs() < 1e-6));
+    }
+
+    #[test]
+    fn rebase_keeps_the_picture() {
+        let mut c = camera(Pose::SOLID);
+        let (from, to) = (([1.0, 2.0, 3.0], 4.0), ([-7.0, 0.0, 1.0], 0.001));
+        let local = [0.3, -0.2, 0.1];
+        let at = |b: (Vec3, f64)| std::array::from_fn(|i| b.0[i] + local[i] * b.1);
+        let before = c.project(at(from)).unwrap();
+        c.rebase(from, to);
+        let after = c.project(at(to)).unwrap();
+        assert!((before.x - after.x).abs() < 1e-6 && (before.y - after.y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn turning_takes_the_short_way() {
+        let mut c = camera(Pose::SOLID);
+        c.goal.yaw = 20.0;
+        c.pose = c.goal;
+        c.turn_to(Pose::SOLID);
+        assert!((c.pose.yaw - c.goal.yaw).abs() < 3.2);
     }
 
     #[test]
@@ -278,7 +337,7 @@ mod tests {
                 ..Pose::SOLID
             });
             c.goal.target[1] = 0.0;
-            c.zoom_at(0.5, [700.0, 20.0]);
+            c.zoom_to(0.5, c.spot([700.0, 20.0], [0.0; 3], Plane::Floor));
             assert!(c.goal.target.iter().all(|v| v.abs() < 60.0), "{:?}", c.goal);
         }
     }

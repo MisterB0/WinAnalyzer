@@ -315,6 +315,7 @@ mod tests {
         let still = Motion {
             duration: 0.0,
             spread: 0.0,
+            rising: false,
             source: None,
         };
         animation.retarget(Arc::clone(&scene), 0.0, &still);

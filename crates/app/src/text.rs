@@ -1,6 +1,6 @@
 //! Everything the user reads. German for now, a second language follows.
 
-use winanalyzer_core::{FileType, ReadStatus, ScanError};
+use winanalyzer_core::{FileType, ReadStatus, ScanError, View};
 
 pub const FOLDERS: &str = "Größte Ordner";
 pub const FILES: &str = "Größte Dateien";
@@ -8,7 +8,22 @@ pub const FILE_TYPES: &str = "Dateitypen";
 pub const UNREAD: &str = "Noch nicht gelesen";
 pub const STOP: &str = "Scan abbrechen";
 pub const RESCAN: &str = "Scan wiederholen";
-pub const HINT: &str = "Gleich hohe Boxen: Je mehr Fläche, desto mehr Platz belegt der Ordner.";
+pub const BOXES: &str = "Boxen";
+pub const CLOUD: &str = "Punktwolke";
+pub const TREE: &str = "Baum";
+pub const NEW: &str = "Neu";
+pub const OLD: &str = "Alt";
+
+pub fn hint(view: View) -> &'static str {
+    match view {
+        View::Boxes => "Gleich hohe Boxen: Je mehr Fläche, desto mehr Platz belegt der Ordner.",
+        View::Cloud => "Jeder Haufen ist ein Dateityp. Vorne liegen neue Dateien, hinten alte.",
+        View::Tree => {
+            "Stamm und Äste bestehen aus den Dateien. Je dicker ein Ast, desto mehr Platz \
+             belegt der Ordner."
+        }
+    }
+}
 
 pub fn no_graphics(reason: &str) -> String {
     format!(

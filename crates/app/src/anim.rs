@@ -7,7 +7,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use winanalyzer_core::{NodeId, PointKey, Scene};
+use winanalyzer_core::{NodeId, PointKey, Scene, View};
 
 /// One point as the graphics card sees it.
 #[repr(C)]
@@ -39,6 +39,8 @@ pub struct BoxInstance {
 /// Where new points come from while scanning. Relative to the opened folder's size.
 #[derive(Clone, Copy, Debug)]
 pub struct Disc {
+    /// Facing the viewer instead of lying flat.
+    pub upright: bool,
     pub height: f32,
     pub inner: f32,
     pub outer: f32,
@@ -50,6 +52,8 @@ pub struct Motion {
     pub duration: f32,
     /// Points set off at random times within this many seconds.
     pub spread: f32,
+    /// Lower places are filled first, like a growing tree.
+    pub rising: bool,
     pub source: Option<Disc>,
 }
 
@@ -142,11 +146,24 @@ impl Animation {
         let length = |v: f64| (v / scale) as f32;
 
         let old = self.scene.take();
+        // Another view is another world. Carry over the picture instead of world positions.
+        let replaced = old.as_ref().is_some_and(|old| is_other_world(old, &scene));
+        let before = (self.origin, self.scale);
+        if replaced {
+            (self.origin, self.scale) = (origin, scale);
+        }
         let old_index: HashMap<PointKey, usize> = old
             .iter()
             .flat_map(|s| s.points.iter().enumerate().map(|(i, p)| (p.key, i)))
             .collect();
-        let old_homes = Homes::new(old.as_deref());
+        let mut old_homes = Homes::new(old.as_deref());
+        if replaced {
+            for place in old_homes.places.values_mut() {
+                *place = std::array::from_fn(|i| {
+                    origin[i] + (place[i] - before.0[i]) / before.1 * scale
+                });
+            }
+        }
         let new_homes = Homes::new(Some(&scene));
 
         let mut points = Vec::with_capacity(scene.points.len());
@@ -154,7 +171,12 @@ impl Animation {
         let mut kept = vec![false; old_index.len()];
         for p in &scene.points {
             let seed = random(p.key);
-            let mut delay = seed * motion.spread;
+            let mut delay = motion.spread
+                * if motion.rising {
+                    (local(p.pos)[1] + 0.5).clamp(0.0, 1.0) * 0.8 + seed * 0.2
+                } else {
+                    seed
+                };
             let mut from_radius = length(p.radius);
             let from = if let Some(&i) = old_index.get(&p.key) {
                 kept[i] = true;
@@ -171,7 +193,12 @@ impl Animation {
                 let distance =
                     disc.inner + (disc.outer - disc.inner) * random((p.key, 2u32)).sqrt();
                 let height = disc.height + 0.04 * (random((p.key, 3u32)) - 0.5);
-                [angle.cos() * distance, height, angle.sin() * distance]
+                let [x, z] = [angle.cos() * distance, angle.sin() * distance];
+                if disc.upright {
+                    [x, z, 0.0]
+                } else {
+                    [x, height, z]
+                }
             } else {
                 from_radius = 0.0;
                 local(old_homes.nearest(p.dir, &new_homes).unwrap_or(p.pos))
@@ -214,11 +241,12 @@ impl Animation {
             .collect();
         let mut boxes = Vec::with_capacity(scene.boxes.len() + 1);
         for b in &scene.boxes {
-            let to_brightness = brightness(
-                b.level,
-                b.dir == scene.focus,
-                b.half[0].min(b.half[2]) / scale,
-            );
+            let to_brightness = if scene.view == View::Boxes {
+                let size = b.half[0].min(b.half[2]) / scale;
+                brightness(b.level, b.dir == scene.focus, size)
+            } else {
+                0.0
+            };
             let ((center, half), from_brightness) = match old_boxes.get(&b.dir) {
                 Some(&i) => (self.box_at(i, now), self.brightness_at(i, now)),
                 None => ((b.center, b.half), 0.0),
@@ -293,6 +321,11 @@ impl Animation {
     fn to_world(&self, p: [f32; 3]) -> [f64; 3] {
         std::array::from_fn(|i| self.origin[i] + f64::from(p[i]) * self.scale)
     }
+}
+
+/// Whether positions in the two scenes have nothing to do with each other.
+pub fn is_other_world(a: &Scene, b: &Scene) -> bool {
+    a.view != b.view || (a.view == View::Tree && a.flat != b.flat)
 }
 
 /// How clearly the outline of a box is drawn. `size` is relative to the opened folder.
@@ -385,7 +418,7 @@ impl Hasher for IdHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winanalyzer_core::{DirBatch, EntryKind, Tree, ViewOptions, layout_boxes};
+    use winanalyzer_core::{DirBatch, EntryKind, Tree, ViewOptions, layout_boxes, layout_cloud};
 
     fn tree() -> Tree {
         let mut t = Tree::new(std::path::Path::new(r"\\?\C:\"));
@@ -430,6 +463,7 @@ mod tests {
     const MOVE: Motion = Motion {
         duration: 1.0,
         spread: 0.5,
+        rising: false,
         source: None,
     };
 
@@ -473,6 +507,50 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_view_keeps_the_picture() {
+        let t = tree();
+        let boxes = scene(&t, first_dir(&t), 1000);
+        let options = ViewOptions {
+            budget: 1000,
+            unread: 0,
+            finished: true,
+            flat: false,
+            now: 0,
+        };
+        let cloud = Arc::new(layout_cloud(&t, first_dir(&t), &options));
+        let mut a = Animation::new();
+        a.retarget(boxes.clone(), 0.0, &MOVE);
+        let old: Vec<_> = a.instances().to_vec();
+        a.retarget(cloud.clone(), 9.0, &MOVE);
+        let mut compared = 0;
+        for (i, p) in cloud.points.iter().enumerate() {
+            if let Some(k) = boxes.points.iter().position(|q| q.key == p.key) {
+                let (from, to) = (a.instances()[i].from, old[k].to);
+                assert!((0..3).all(|i| (from[i] - to[i]).abs() < 1e-4));
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 40);
+        assert!(a.boxes().iter().all(|b| b.to_brightness == 0.0));
+    }
+
+    #[test]
+    fn rising_points_fill_from_below() {
+        let t = tree();
+        let mut a = Animation::new();
+        let rising = Motion {
+            rising: true,
+            spread: 1.0,
+            ..MOVE
+        };
+        a.retarget(scene(&t, Tree::ROOT, 1000), 0.0, &rising);
+        for p in a.instances() {
+            let expected = (p.to[1] + 0.5) * 0.8;
+            assert!((expected..expected + 0.21).contains(&p.delay));
+        }
+    }
+
+    #[test]
     fn vanished_point_flies_home() {
         let t = tree();
         let all = scene(&t, Tree::ROOT, 1000);
@@ -507,6 +585,7 @@ mod tests {
         let mut a = Animation::new();
         let motion = Motion {
             source: Some(Disc {
+                upright: false,
                 height: 0.5,
                 inner: 0.2,
                 outer: 0.4,

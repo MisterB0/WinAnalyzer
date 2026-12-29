@@ -4,16 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winanalyzer_core::{
-    EntryKind, FileType, NodeId, PointKey, ScanOptions, ScanStats, Scene, Tree, ViewOptions,
-    layout_boxes, normalize_root, scan, volume_used,
+    EntryKind, FileType, NodeId, PointKey, ScanOptions, ScanStats, Scene, Tree, View, ViewOptions,
+    layout_boxes, layout_cloud, layout_tree, normalize_root, scan, volume_used,
 };
 
 use crate::text;
 
-const POINT_BUDGET: usize = 100_000;
 const SCENE_INTERVAL: Duration = Duration::from_secs(1);
 const INFO_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_ROWS: usize = 9;
@@ -65,8 +64,18 @@ pub struct Update {
     pub hover: Option<Hover>,
 }
 
+/// How the opened folder is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrangement {
+    pub view: View,
+    pub flat: bool,
+    /// Maximum number of points.
+    pub budget: usize,
+}
+
 struct Request {
     focus: NodeId,
+    arrangement: Arrangement,
     /// Taken by the thread when it answers.
     hover: Option<PointKey>,
     quit: bool,
@@ -88,10 +97,15 @@ pub struct Worker {
 
 impl Worker {
     /// `wake` is called whenever [`Worker::take`] has something new.
-    pub fn start(root: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Worker {
+    pub fn start(
+        root: PathBuf,
+        arrangement: Arrangement,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Worker {
         let shared = Arc::new(Shared {
             request: Mutex::new(Request {
                 focus: Tree::ROOT,
+                arrangement,
                 hover: None,
                 quit: false,
             }),
@@ -112,6 +126,11 @@ impl Worker {
 
     pub fn open(&self, dir: NodeId) {
         lock(&self.shared.request).focus = dir;
+        self.shared.changed.notify_one();
+    }
+
+    pub fn arrange(&self, arrangement: Arrangement) {
+        lock(&self.shared.request).arrangement = arrangement;
         self.shared.changed.notify_one();
     }
 
@@ -190,7 +209,10 @@ fn run(root: &Path, shared: &Shared) {
         publisher.publish(&result.tree, &result.stats, state.clone());
         let request = lock(&shared.request);
         // Holding the lock from the check to the wait means that no request can be missed.
-        if !request.quit && request.focus == publisher.focus && request.hover.is_none() {
+        let answered = request.focus == publisher.focus
+            && Some(request.arrangement) == publisher.arrangement
+            && request.hover.is_none();
+        if !request.quit && answered {
             drop(
                 shared
                     .changed
@@ -207,6 +229,7 @@ struct Publisher<'a> {
     /// Bytes in use on the drive, if a whole drive is scanned.
     volume_used: Option<u64>,
     focus: NodeId,
+    arrangement: Option<Arrangement>,
     last_scene: Option<Instant>,
     last_info: Option<Instant>,
 }
@@ -221,6 +244,7 @@ impl<'a> Publisher<'a> {
             shared,
             volume_used,
             focus: Tree::ROOT,
+            arrangement: None,
             last_scene: None,
             last_info: None,
         }
@@ -233,12 +257,13 @@ impl<'a> Publisher<'a> {
 
     /// Returns the folder the window wants to see.
     fn publish(&mut self, tree: &Tree, stats: &ScanStats, state: State) -> NodeId {
-        let (focus, hover) = {
+        let (focus, arrangement, hover) = {
             let mut request = lock(&self.shared.request);
-            (request.focus, request.hover.take())
+            (request.focus, request.arrangement, request.hover.take())
         };
         let scanning = state == State::Scanning;
         let moved = focus != self.focus;
+        let rearranged = Some(arrangement) != self.arrangement;
         let due = |last: Option<Instant>, interval| {
             moved || last.is_none_or(|t| scanning && t.elapsed() >= interval)
         };
@@ -249,21 +274,29 @@ impl<'a> Publisher<'a> {
             self.last_info = Some(Instant::now());
         }
         update.hover = hover.map(|key| describe(tree, key));
-        if due(self.last_scene, SCENE_INTERVAL) {
+        if rearranged || due(self.last_scene, SCENE_INTERVAL) {
             let unread = self
                 .volume_used
                 .map_or(0, |used| used.saturating_sub(tree.allocated(Tree::ROOT)));
             let options = ViewOptions {
-                budget: POINT_BUDGET,
+                budget: arrangement.budget,
                 unread,
                 finished: !scanning,
-                flat: false,
-                now: 0,
+                flat: arrangement.flat,
+                now: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX)),
             };
-            update.scene = Some(Arc::new(layout_boxes(tree, focus, &options)));
+            let layout = match arrangement.view {
+                View::Boxes => layout_boxes,
+                View::Cloud => layout_cloud,
+                View::Tree => layout_tree,
+            };
+            update.scene = Some(Arc::new(layout(tree, focus, &options)));
             self.last_scene = Some(Instant::now());
         }
         self.focus = focus;
+        self.arrangement = Some(arrangement);
 
         if update.scene.is_some() || update.info.is_some() || update.hover.is_some() {
             {
@@ -390,8 +423,14 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    const BOXES: Arrangement = Arrangement {
+        view: View::Boxes,
+        flat: false,
+        budget: 1000,
+    };
+
     fn start(root: &Path) -> Worker {
-        Worker::start(root.to_owned(), || {})
+        Worker::start(root.to_owned(), BOXES, || {})
     }
 
     /// Collects updates until `done` accepts what has arrived so far.
@@ -477,6 +516,28 @@ mod tests {
         for _ in 0..2 {
             worker.hover(key);
             wait(&worker, |u| u.hover.is_some());
+        }
+    }
+
+    #[test]
+    fn arrange_changes_the_view_during_and_after_the_scan() {
+        for finished in [false, true] {
+            let worker = start(Path::new(r"C:\Windows\System32\drivers"));
+            wait(&worker, |u| {
+                u.scene.is_some() && (!finished || state(u) == Some(&State::Done))
+            });
+            for view in [View::Cloud, View::Boxes] {
+                worker.arrange(Arrangement { view, ..BOXES });
+                wait(&worker, |u| {
+                    u.scene.as_ref().is_some_and(|s| s.view == view)
+                });
+            }
+            worker.arrange(Arrangement {
+                budget: 50,
+                ..BOXES
+            });
+            let few = |u: &Update| u.scene.as_ref().is_some_and(|s| s.points.len() <= 50);
+            wait(&worker, few);
         }
     }
 

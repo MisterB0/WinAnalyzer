@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_title("WinAnalyzer")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([720.0, 480.0]),
+            .with_min_inner_size([880.0, 480.0]),
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: 32,
         multisampling: render::SAMPLES as u16,

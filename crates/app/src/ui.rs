@@ -6,13 +6,14 @@ use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use eframe::egui_wgpu;
-use winanalyzer_core::{FileType, NodeId, PointKey, SceneBox, animations_enabled};
+use winanalyzer_core::{FileType, LabelText, NodeId, PointKey, SceneBox, View, animations_enabled};
 
-use crate::anim::{Animation, Disc, Motion};
-use crate::camera::{Camera, Pose};
+use crate::anim::{Animation, Disc, Motion, is_other_world};
+use crate::camera::{Camera, Plane, Pose};
+use crate::quality::{self, Quality};
 use crate::render::{Frame, Geometry, ScenePaint, SceneRenderer, color};
 use crate::text;
-use crate::worker::{Hover, Info, Row, State, Worker};
+use crate::worker::{Arrangement, Hover, Info, Row, State, Worker};
 
 const LINE: Color32 = Color32::from_gray(0x5c);
 const ACTIVE: Color32 = Color32::from_gray(0x3d);
@@ -24,16 +25,60 @@ const TOP: f64 = 130.0;
 const BOTTOM: f64 = 70.0;
 const MARGIN: f32 = 22.0;
 
-const DISC: Disc = Disc {
-    height: 0.5,
-    inner: 0.18,
-    outer: 0.42,
-};
-/// Around the boxes instead of above them, where it would hide them from the top.
-const FLAT_DISC: Disc = Disc {
-    height: 0.0,
-    inner: 0.8,
-    outer: 0.92,
+/// Where new points wait while scanning.
+fn disc(view: View, flat: bool) -> Disc {
+    let above = Disc {
+        upright: false,
+        height: 0.5,
+        inner: 0.18,
+        outer: 0.42,
+    };
+    match (view, flat) {
+        // Around the scene instead of above it, where it would hide it from the top.
+        (View::Boxes, true) => Disc {
+            height: 0.0,
+            inner: 0.8,
+            outer: 0.92,
+            ..above
+        },
+        (View::Cloud, true) => Disc {
+            upright: true,
+            inner: 0.75,
+            outer: 0.85,
+            ..above
+        },
+        (_, false) if view != View::Tree => above,
+        // The tree grows out of the ground.
+        _ => Disc {
+            height: -0.52,
+            inner: 0.12,
+            outer: 0.45,
+            ..above
+        },
+    }
+}
+
+/// From where a view is looked at.
+fn pose(view: View, flat: bool) -> Pose {
+    let front = |yaw, pitch| Pose {
+        yaw,
+        pitch,
+        ..if flat { Pose::FLAT } else { Pose::SOLID }
+    };
+    match (view, flat) {
+        (View::Boxes, false) => Pose::SOLID,
+        (View::Boxes, true) => Pose::FLAT,
+        (_, true) => front(0.0, 0.0),
+        (View::Cloud, false) => front(0.55, 0.28),
+        (View::Tree, false) => front(0.5, 0.16),
+    }
+}
+
+/// What is shown first.
+const FIRST: Arrangement = Arrangement {
+    view: View::Boxes,
+    flat: false,
+    budget: quality::FULL,
 };
 
 pub struct App {
@@ -43,7 +88,11 @@ pub struct App {
     animation: Animation,
     geometry: Arc<Geometry>,
     camera: Camera,
+    view: View,
     flat: bool,
+    quality: Quality,
+    /// The last frame was part of a movement.
+    was_moving: bool,
     highlight: Option<FileType>,
     hover: Option<PointKey>,
     hover_text: Option<Hover>,
@@ -74,13 +123,16 @@ impl App {
         set_style(ctx);
         let animation = Animation::new();
         App {
-            worker: start_worker(ctx, &root),
+            worker: start_worker(ctx, &root, FIRST),
             root,
             info: None,
             geometry: Geometry::new(&animation),
             animation,
             camera: Camera::new(Pose::SOLID),
-            flat: false,
+            view: FIRST.view,
+            flat: FIRST.flat,
+            quality: Quality::new(),
+            was_moving: false,
             highlight: None,
             hover: None,
             hover_text: None,
@@ -120,26 +172,53 @@ impl App {
             self.pending = None;
         }
         let scanning = self.scanning();
+        let old = self.animation.scene().cloned();
+        let turned = old
+            .as_ref()
+            .is_some_and(|old| (old.view, old.flat) != (scene.view, scene.flat));
+        let (view, flat) = (scene.view, scene.flat);
+        if let Some(old) = old.filter(|old| is_other_world(old, &scene)) {
+            self.camera
+                .rebase((old.center, old.size), (scene.center, scene.size));
+        }
+        let rising = view == View::Tree;
+        let still = Motion {
+            duration: 0.0,
+            spread: 0.0,
+            rising,
+            source: None,
+        };
         let motion = match (self.animate, scanning && (first || same_folder)) {
-            (false, _) => Motion {
-                duration: 0.0,
-                spread: 0.0,
-                source: None,
+            (false, _) => still,
+            _ if turned => Motion {
+                duration: 1.1,
+                spread: if rising { 0.8 } else { 0.4 },
+                ..still
             },
             (true, true) => Motion {
                 duration: 1.0,
                 spread: 1.0,
-                source: Some(if self.flat { FLAT_DISC } else { DISC }),
+                source: Some(disc(view, flat)),
+                ..still
             },
             (true, false) => Motion {
                 duration: 0.8,
                 spread: 0.3,
-                source: None,
+                rising: false,
+                ..still
             },
         };
         self.animation.retarget(scene, now, &motion);
         self.geometry = Geometry::new(&self.animation);
-        if (self.follow && !same_folder) || first || (was_scanning && !scanning && !self.moved) {
+        if turned || first {
+            self.camera.turn_to(pose(view, flat));
+            self.moved = false;
+        }
+        if turned
+            || (self.follow && !same_folder)
+            || first
+            || (was_scanning && !scanning && !self.moved)
+        {
             self.reframe = true;
             self.snap |= first;
         }
@@ -170,37 +249,48 @@ impl App {
             return;
         };
         let (mut center, mut half) = (focus.center, focus.half);
-        if self.scanning() && focus.level == 0 && focus.parent.is_none() {
+        let size = self.animation.scale;
+        if self.scanning() && focus.parent.is_none() {
             // Leave room for the disc.
-            let size = (half[0] * half[2]).sqrt() * 2.0;
-            if self.flat {
-                half = [half[0].max(size * 0.95), half[1], half[2].max(size * 0.95)];
-            } else {
-                center[1] += size * 0.2;
-                half[1] += size * 0.2;
+            match (self.view, self.flat) {
+                (View::Tree, _) => {}
+                (View::Boxes, true) => {
+                    half = [half[0].max(size * 0.95), half[1], half[2].max(size * 0.95)];
+                }
+                (View::Cloud, true) => {
+                    half = [half[0].max(size * 0.87), half[1].max(size * 0.87), half[2]];
+                }
+                (_, false) => {
+                    let above = size * 0.55 - half[1];
+                    center[1] += above / 2.0;
+                    half[1] += above / 2.0;
+                }
             }
         }
         self.camera.frame(center, half, TOP, BOTTOM);
     }
 
-    fn set_flat(&mut self, flat: bool) {
+    fn toggle_highlight(&mut self, t: FileType) {
+        self.highlight = (self.highlight != Some(t)).then_some(t);
+    }
+
+    /// The camera follows once the new scene arrives.
+    fn arrange(&mut self, view: View, flat: bool) {
+        self.view = view;
         self.flat = flat;
-        let pose = if flat { Pose::FLAT } else { Pose::SOLID };
-        let yaw = self.camera.goal.yaw;
-        self.camera.goal = Pose {
-            span: self.camera.goal.span,
-            target: self.camera.goal.target,
-            ..pose
-        };
-        // Take the short way around.
-        let turns = ((yaw - pose.yaw) / std::f64::consts::TAU).round();
-        self.camera.pose.yaw -= turns * std::f64::consts::TAU;
-        self.moved = false;
-        self.frame_folder();
+        self.worker.arrange(self.arrangement());
+    }
+
+    fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            view: self.view,
+            flat: self.flat,
+            budget: self.quality.budget(),
+        }
     }
 
     fn rescan(&mut self, ctx: &egui::Context) {
-        self.worker = start_worker(ctx, &self.root);
+        self.worker = start_worker(ctx, &self.root, self.arrangement());
         self.info = None;
         // The renderer recognizes new scenes by their version, so it has to go on counting.
         let version = self.animation.version;
@@ -245,7 +335,8 @@ impl App {
         let Some((focus, parent)) = self.focus_box() else {
             return;
         };
-        let focus_size = focus.half[0].max(focus.half[2]);
+        let extent = |b: &SceneBox| b.half.into_iter().fold(0.0, f64::max);
+        let focus_size = extent(focus);
         // Beyond these limits there is nothing to see.
         let limits = [focus_size * 0.02, 400.0];
         let factor = factor.clamp(
@@ -253,31 +344,46 @@ impl App {
             limits[1] / self.camera.goal.span,
         );
         let enough = self.camera.size[0].min(self.camera.size[1]);
-        let radius = |b: &SceneBox| {
-            let p = self.camera.project(b.center)?;
-            Some(b.half[0].max(b.half[2]) * p.scale)
+        let radius = |b: &SceneBox| Some(extent(b) * self.camera.project(b.center)?.scale);
+        let Some(scene) = self.animation.scene() else {
+            return;
+        };
+        let children = || scene.boxes.iter().filter(|b| b.level == 1);
+        // What the pointer is on, and the place in the scene that should stay under it.
+        let (child, spot) = match scene.view {
+            View::Boxes => {
+                let spot = self.camera.spot(at, scene.center, Plane::Floor);
+                let contains = |b: &&SceneBox| {
+                    [0, 2]
+                        .iter()
+                        .all(|&i| (spot[i] - b.center[i]).abs() <= b.half[i])
+                };
+                (children().find(contains), spot)
+            }
+            View::Cloud => (None, self.camera.spot(at, scene.center, Plane::Facing)),
+            View::Tree => {
+                // Branches overlap on screen. Take the one whose middle is closest.
+                let nearest = children()
+                    .filter_map(|b| {
+                        let p = self.camera.project(b.center)?;
+                        let off = (p.x - at[0]).hypot(p.y - at[1]) / (extent(b) * p.scale);
+                        (off < 1.0).then_some((off, b))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, b)| b);
+                let anchor = nearest.unwrap_or(focus).center;
+                (nearest, self.camera.spot(at, anchor, Plane::Facing))
+            }
         };
         let next = if factor < 1.0 {
-            let spot = self.camera.spot(at);
-            let contains = |b: &SceneBox| {
-                [0, 2]
-                    .iter()
-                    .all(|&i| (spot[i] - b.center[i]).abs() <= b.half[i])
-            };
-            self.animation.scene().and_then(|scene| {
-                scene
-                    .boxes
-                    .iter()
-                    .find(|b| b.level == 1 && contains(b))
-                    .filter(|b| radius(b).is_some_and(|r| r > enough * 0.42))
-                    .map(|b| b.dir)
-            })
+            child.filter(|b| radius(b).is_some_and(|r| r > enough * 0.42))
         } else {
             parent
+                .filter(|_| scene.view != View::Cloud)
                 .filter(|b| radius(b).is_some_and(|r| r < enough * 0.38))
-                .map(|b| b.dir)
         };
-        self.camera.zoom_at(factor, at);
+        let next = next.map(|b| b.dir);
+        self.camera.zoom_to(factor, spot);
         self.moved = true;
         if let Some(dir) = next
             && self.pending.is_none()
@@ -438,36 +544,77 @@ impl App {
             wanted.insert(0, (scene.boxes.len(), None, text::UNREAD.to_owned(), 0));
         }
 
+        let mut wanted: Vec<Label> = wanted
+            .into_iter()
+            .map(|(index, dir, text, _)| {
+                let (center, half) = self.animation.box_at(index, now);
+                Label {
+                    text,
+                    pos: [center[0], center[1] + half[1], center[2]],
+                    action: dir.map(Action::Open),
+                    beside: false,
+                }
+            })
+            .collect();
+        wanted.extend(scene.labels.iter().map(|l| {
+            let (name, action) = match &l.text {
+                LabelText::Folder(dir, name) => (name.as_str(), Some(Action::Open(*dir))),
+                LabelText::Type(t) => (text::file_type(*t), Some(Action::Highlight(*t))),
+                LabelText::New => (text::NEW, None),
+                LabelText::Old => (text::OLD, None),
+            };
+            Label {
+                text: match l.bytes {
+                    0 => name.to_owned(),
+                    bytes => format!("{name}  {}", text::size(bytes)),
+                },
+                pos: l.pos,
+                action,
+                beside: scene.view == View::Tree,
+            }
+        }));
+
         let mut used: Vec<Rect> = Vec::new();
         let mut hovered = false;
-        for (index, dir, label, _) in wanted {
-            let (center, half) = self.animation.box_at(index, now);
-            let Some(p) = self
-                .camera
-                .project([center[0], center[1] + half[1], center[2]])
-            else {
+        for Label {
+            text: label,
+            pos,
+            action,
+            beside,
+        } in wanted
+        {
+            let Some(p) = self.camera.project(pos) else {
                 continue;
             };
             let galley =
                 ui.painter()
                     .layout_no_wrap(label, FontId::proportional(14.0), Color32::WHITE);
-            let at = rect.min + vec2(p.x as f32, p.y as f32);
+            let mut at = rect.min + vec2(p.x as f32, p.y as f32);
+            if beside {
+                // Next to the branch, not on top of it.
+                let side = if at.x < rect.center().x { -1.0 } else { 1.0 };
+                at.x += side * (galley.size().x / 2.0 + 18.0);
+            }
             let place = Rect::from_center_size(at, galley.size() + vec2(12.0, 6.0));
             if !free.contains_rect(place) || used.iter().any(|u| u.expand(2.0).intersects(place)) {
                 continue;
             }
             used.push(place);
             let mut fill = LABEL;
-            if let Some(dir) = dir {
+            if let Some(action) = action {
+                let id = ui.scope_id().with(("label", label_id(&action)));
                 let response = ui
-                    .interact(place, ui.scope_id().with(("label", dir)), Sense::click())
+                    .interact(place, id, Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if response.hovered() {
                     hovered = true;
                     fill = HOVERED;
                 }
                 if response.clicked() {
-                    self.open(dir, true);
+                    match action {
+                        Action::Open(dir) => self.open(dir, true),
+                        Action::Highlight(t) => self.toggle_highlight(t),
+                    }
                 }
             }
             ui.painter().rect_filled(place, 3.0, fill);
@@ -509,7 +656,7 @@ impl App {
             ui.label(match info.state {
                 State::Scanning => text::scanning(info.files),
                 State::Stopped => text::stopped(info.files),
-                _ => format!("{}. {}", text::files(info.files), text::HINT),
+                _ => format!("{}. {}", text::files(info.files), text::hint(self.view)),
             });
         });
         if let Some(dir) = open {
@@ -525,16 +672,19 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().button_padding = vec2(13.0, 7.0);
+                for (label, view) in [
+                    (text::BOXES, View::Boxes),
+                    (text::CLOUD, View::Cloud),
+                    (text::TREE, View::Tree),
+                ] {
+                    if choice(ui, label, self.view == view).clicked() {
+                        self.arrange(view, self.flat);
+                    }
+                }
+                ui.add_space(8.0);
                 for (label, flat) in [("3D", false), ("2D", true)] {
-                    let button = egui::Button::new(label)
-                        .fill(if self.flat == flat {
-                            ACTIVE
-                        } else {
-                            Color32::BLACK
-                        })
-                        .stroke(Stroke::new(1.0, LINE));
-                    if ui.add(button).clicked() {
-                        self.set_flat(flat);
+                    if choice(ui, label, self.flat == flat).clicked() {
+                        self.arrange(self.view, flat);
                     }
                 }
                 ui.add_space(8.0);
@@ -580,11 +730,7 @@ impl App {
         ui.label(egui::RichText::new(text::FILE_TYPES).size(17.0));
         for t in FileType::ALL {
             if type_row(ui, t, self.highlight == Some(t)).clicked() {
-                self.highlight = if self.highlight == Some(t) {
-                    None
-                } else {
-                    Some(t)
-                };
+                self.toggle_highlight(t);
             }
         }
         if let Some(dir) = open {
@@ -595,7 +741,8 @@ impl App {
     fn show(&mut self, ui: &mut egui::Ui) {
         let now = self.started.elapsed().as_secs_f64();
         // After a pause without frames, continue smoothly instead of jumping.
-        let step = (now - self.last_frame).min(0.05);
+        let frame_time = now - self.last_frame;
+        let step = frame_time.min(0.05);
         self.last_frame = now;
         self.receive(now);
         let turning = if self.animate {
@@ -616,6 +763,12 @@ impl App {
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ui, |ui| self.canvas(ui, now));
 
+        let moving = turning || self.animation.is_moving(now);
+        // Only between two frames of a movement does the time say something about the speed.
+        if moving && self.was_moving && self.quality.frame(frame_time) {
+            self.worker.arrange(self.arrangement());
+        }
+        self.was_moving = moving;
         if turning || self.animation.is_moving(now) || self.camera.pose != self.camera.goal {
             ui.ctx().request_repaint();
         }
@@ -632,9 +785,9 @@ impl eframe::App for App {
     }
 }
 
-fn start_worker(ctx: &egui::Context, root: &std::path::Path) -> Worker {
+fn start_worker(ctx: &egui::Context, root: &std::path::Path, how: Arrangement) -> Worker {
     let ctx = ctx.clone();
-    Worker::start(root.to_owned(), move || ctx.request_repaint())
+    Worker::start(root.to_owned(), how, move || ctx.request_repaint())
 }
 
 fn set_style(ctx: &egui::Context) {
@@ -666,6 +819,37 @@ fn set_style(ctx: &egui::Context) {
             font.size = 15.0;
         }
     });
+}
+
+struct Label {
+    text: String,
+    pos: [f64; 3],
+    action: Option<Action>,
+    /// Next to the position instead of on top of it.
+    beside: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Open(NodeId),
+    Highlight(FileType),
+}
+
+/// Tells labels apart, for egui.
+fn label_id(action: &Action) -> (Option<NodeId>, Option<u32>) {
+    match action {
+        Action::Open(dir) => (Some(*dir), None),
+        Action::Highlight(t) => (None, Some(*t as u32)),
+    }
+}
+
+fn choice(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let fill = if active { ACTIVE } else { Color32::BLACK };
+    ui.add(
+        egui::Button::new(label)
+            .fill(fill)
+            .stroke(Stroke::new(1.0, LINE)),
+    )
 }
 
 fn list_row(ui: &mut egui::Ui, row: &Row, most: u64) -> egui::Response {
@@ -820,6 +1004,15 @@ mod tests {
             }
         }
 
+        fn arrange(&mut self, view: View, flat: bool) {
+            self.app.arrange(view, flat);
+            self.until(|app| {
+                let scene = app.animation.scene().unwrap();
+                (scene.view, scene.flat) == (view, flat)
+            });
+            self.frame(vec![]);
+        }
+
         fn point_at(&mut self, at: Pos2) {
             self.pointer = at;
             self.frame(vec![egui::Event::PointerMoved(at)]);
@@ -901,7 +1094,7 @@ mod tests {
     }
 
     const FIRST_ROW: Pos2 = pos2(1100.0, 55.0);
-    const BUTTON_2D: Pos2 = pos2(98.0, 764.0);
+    const BUTTON_2D: Pos2 = pos2(352.0, 764.0);
 
     #[test]
     fn list_opens_folders_and_escape_returns() {
@@ -927,8 +1120,7 @@ mod tests {
         let mut h = Harness::new();
         let top = h.opened();
         for flat in [false, true] {
-            h.app.set_flat(flat);
-            h.frame(vec![]);
+            h.arrange(View::Boxes, flat);
             h.point_at(h.place_of("small"));
             for _ in 0..40 {
                 if h.opened() == "small" {
@@ -957,6 +1149,8 @@ mod tests {
 
         h.click(BUTTON_2D);
         assert!(h.app.flat);
+        h.until(|app| app.animation.scene().unwrap().flat);
+        h.frame(vec![]);
         let before = h.app.camera.goal;
         h.drag(pos2(300.0, 600.0), vec2(80.0, 0.0));
         assert_eq!(h.app.camera.goal.yaw, before.yaw);
@@ -1000,8 +1194,7 @@ mod tests {
         }
         for flat in [false, true] {
             let mut h = Harness::with_folder(tempfile::tempdir().unwrap(), folder.path());
-            h.app.set_flat(flat);
-            h.frame(vec![]);
+            h.arrange(View::Boxes, flat);
             let scene = h.app.animation.scene().unwrap().clone();
             let small = scene.boxes.iter().filter(|b| b.level == 1);
             let small = small.min_by_key(|b| b.bytes).unwrap().dir;
@@ -1030,6 +1223,39 @@ mod tests {
     }
 
     #[test]
+    fn every_view_fits_the_window_and_keeps_the_folder() {
+        let mut h = Harness::new();
+        h.click(FIRST_ROW);
+        h.until_opened("big");
+        for flat in [false, true] {
+            for view in [View::Cloud, View::Tree, View::Boxes] {
+                h.arrange(view, flat);
+                assert_eq!(h.opened(), "big");
+                let scene = h.app.animation.scene().unwrap().clone();
+                for p in scene.points.iter().filter(|p| !p.dimmed) {
+                    let at = h.app.camera.project(p.pos).unwrap();
+                    let inside = (0.0..988.0).contains(&at.x) && (100.0..760.0).contains(&at.y);
+                    assert!(inside, "{view:?} flat {flat}: {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_only_zooms_in_the_cloud() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        h.arrange(View::Cloud, false);
+        h.point_at(pos2(480.0, 400.0));
+        let before = h.app.camera.goal.span;
+        for _ in 0..15 {
+            h.wheel(1.0);
+        }
+        assert!(h.app.camera.goal.span < before / 2.0);
+        assert_eq!(h.opened(), top);
+    }
+
+    #[test]
     fn rescan_shows_what_changed() {
         let mut h = Harness::new();
         let before = h.app.geometry.version();
@@ -1048,6 +1274,7 @@ mod tests {
         let motion = Motion {
             duration: 60.0,
             spread: 0.0,
+            rising: false,
             source: None,
         };
         h.app.animation.retarget(scene.clone(), now, &motion);

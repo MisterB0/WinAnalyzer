@@ -149,32 +149,37 @@ pub fn scan(
         let mut outstanding = 1usize;
         let mut last_progress: Option<Instant> = None;
         while outstanding > 0 && !cancel.load(Ordering::Relaxed) {
-            let (job, batch) = match receiver.recv_timeout(CANCEL_CHECK_INTERVAL) {
-                Ok(message) => message,
+            let message = match receiver.recv_timeout(CANCEL_CHECK_INTERVAL) {
+                Ok(message) => Some(message),
                 // Workers only finish early by panicking. Leave, and the scope passes it on.
                 Err(RecvTimeoutError::Timeout) if workers.iter().any(|w| w.is_finished()) => break,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            outstanding -= 1;
-            if job.dir == Tree::ROOT && batch.is_empty() && batch.status != ReadStatus::Complete {
-                return Err(ScanError::RootUnreadable(root.to_owned(), batch.status));
+            if let Some((job, batch)) = message {
+                outstanding -= 1;
+                if job.dir == Tree::ROOT && batch.is_empty() && batch.status != ReadStatus::Complete
+                {
+                    return Err(ScanError::RootUnreadable(root.to_owned(), batch.status));
+                }
+                stats.count(&batch);
+                tree.insert(job.dir, &batch);
+
+                let jobs: Vec<Job> = tree
+                    .children(job.dir)
+                    .filter(|&child| tree.kind(child) == EntryKind::Dir)
+                    .map(|child| Job {
+                        dir: child,
+                        path: join(&job.path, tree.name_units(child)),
+                    })
+                    .collect();
+                outstanding += jobs.len();
+                queue.push_all(jobs);
             }
-            stats.count(&batch);
-            tree.insert(job.dir, &batch);
 
-            let jobs: Vec<Job> = tree
-                .children(job.dir)
-                .filter(|&child| tree.kind(child) == EntryKind::Dir)
-                .map(|child| Job {
-                    dir: child,
-                    path: join(&job.path, tree.name_units(child)),
-                })
-                .collect();
-            outstanding += jobs.len();
-            queue.push_all(jobs);
-
-            if last_progress.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+            // Also ask while a slow folder holds everything up: the answer may have changed.
+            let root_read = tree.status(Tree::ROOT) != Some(ReadStatus::Pending);
+            if root_read && last_progress.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
                 stats.elapsed = started.elapsed();
                 let first = on_progress(&tree, &stats).filter(|&dir| dir != Tree::ROOT);
                 queue.prioritize(first.map(|dir| tree.path_units(dir)));
