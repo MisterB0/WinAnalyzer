@@ -2,7 +2,7 @@
 
 See what takes up space on a Windows drive.
 
-WinAnalyzer is in early development. It consists of a desktop app that shows your files as points in nested boxes, and a fast command line scanner. More 2D and 3D views are planned.
+WinAnalyzer is in early development. It consists of a desktop app that shows your files as points in three different views, and a fast command line scanner.
 
 ## Desktop app
 
@@ -10,17 +10,25 @@ WinAnalyzer is in early development. It consists of a desktop app that shows you
 winanalyzer-app C:
 ```
 
-Files fly into the boxes of their folders while the scan is running. The more floor space a box has, the more disk space its folder occupies. Colors stand for file types. Without an argument, the app scans the system drive. The app is in German for now.
+Files fly to their place while the scan is running. Colors stand for file types. Switch between the views at any time, in 3D or 2D: the same points fly on to their new place.
+
+| View | What it shows |
+|---|---|
+| Boxes | Folders as nested boxes. More floor space means more disk space |
+| Cloud | A cluster for each file type, new files in front and old ones behind |
+| Tree | Trunk and branches made of nothing but files. Thicker branches mean more disk space |
+
+Without an argument, the app scans the system drive. The app is in German for now.
 
 | Input | Effect |
 |---|---|
-| Mouse wheel | Zoom. Opens the folder under the pointer, or closes it again |
+| Mouse wheel | Zoom. In boxes and tree, opens the folder under the pointer or closes it again |
 | Drag | Turn in 3D, move in 2D |
 | Drag with the right button | Move |
 | Click on a point, a name or a list entry | Open that folder |
 | Esc | Go up one folder |
 
-On large drives, small files are combined into one point per folder. Opening a folder splits it up again.
+On large drives, small files are combined into one point per folder. Opening a folder splits it up again. If your computer cannot keep up, WinAnalyzer reduces the number of points.
 
 ## Command line
 

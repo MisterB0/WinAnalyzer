@@ -214,7 +214,10 @@ impl App {
             self.camera.turn_to(pose(view, flat));
             self.moved = false;
         }
-        if turned
+        // The tree starts as a bare trunk and gets larger with every folder found.
+        let growing = scanning && same_folder && view == View::Tree && !self.moved;
+        if growing
+            || turned
             || (self.follow && !same_folder)
             || first
             || (was_scanning && !scanning && !self.moved)
@@ -253,7 +256,12 @@ impl App {
         if self.scanning() && focus.parent.is_none() {
             // Leave room for the disc.
             match (self.view, self.flat) {
-                (View::Tree, _) => {}
+                (View::Tree, flat) => {
+                    half[0] = half[0].max(size * 0.46);
+                    if !flat {
+                        half[2] = half[2].max(size * 0.46);
+                    }
+                }
                 (View::Boxes, true) => {
                     half = [half[0].max(size * 0.95), half[1], half[2].max(size * 0.95)];
                 }
