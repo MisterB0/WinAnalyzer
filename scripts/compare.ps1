@@ -1,8 +1,9 @@
 <#
 Compares WinAnalyzer with WinDirStat and WizTree on the same folder or drive.
 
-Measures the time from starting each program until it exits. WinDirStat and WizTree can only
-do this by exporting a CSV file, so their times include writing it. All programs run with the
+Total is the time from starting each program until it exits. WinDirStat and WizTree can only
+run unattended by exporting a CSV file, which WinAnalyzer does not do. Scan is therefore the
+fairer number: for them it ends when the CSV file appears, right after scanning. All programs run with the
 rights of the calling shell: start an elevated shell to measure their NTFS mode.
 
   pwsh scripts/compare.ps1 -Path C:\ -WinDirStat D:\t\WinDirStat.exe -WizTree D:\t\WizTree64.exe
@@ -57,8 +58,8 @@ try {
             # Rotate the order so that no program always profits from the others' cache.
             $name = $names[($i + $round) % $names.Count]
             $exe, $arguments = $tools[$name]
-            $csv = Join-Path $work "$name.csv"
-            Remove-Item $csv -ErrorAction Ignore
+            # A new name each time: Windows gives a recreated file its old creation time back.
+            $csv = Join-Path $work "$name-$round.csv"
             $arguments = $arguments | ForEach-Object { $_.Replace('{csv}', $csv) }
 
             $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -66,24 +67,30 @@ try {
             $finished = $process.WaitForExit($TimeoutSeconds * 1000)
             $watch.Stop()
             if (-not $finished) { $process.Kill() }
+            $total = $watch.Elapsed.TotalSeconds
             $ok = $finished -and ($name -eq 'WinAnalyzer' -or (Test-Path $csv))
+            $scan = if ($name -ne 'WinAnalyzer' -and $ok) { ((Get-Item $csv).CreationTime - $process.StartTime).TotalSeconds } else { $total }
+            Remove-Item $csv -ErrorAction Ignore
             # Round 0 only fills the cache.
-            [pscustomobject]@{ Round = $round; Tool = $name; Seconds = $watch.Elapsed.TotalSeconds; Ok = $ok }
+            [pscustomobject]@{ Round = $round; Tool = $name; Scan = $scan; Total = $total; Ok = $ok }
         }
     }
 
     $results | Where-Object { -not $_.Ok } | ForEach-Object { Write-Warning "$($_.Tool), round $($_.Round): no result" }
     $results | Where-Object { $_.Round -gt 0 -and $_.Ok } | Group-Object Tool | ForEach-Object {
-        $group = $_
-        $sorted = @($_.Group.Seconds | Sort-Object)
+        $scans = @($_.Group.Scan | Sort-Object)
+        $totals = @($_.Group.Total | Sort-Object)
+        $middle = [math]::Floor($scans.Count / 2)
+        $first = $results | Where-Object Round -EQ 0 | Where-Object Tool -EQ $_.Name
         [pscustomobject]@{
-            Tool   = $_.Name
-            Median = [math]::Round($sorted[[math]::Floor($sorted.Count / 2)], 2)
-            Min    = [math]::Round($sorted[0], 2)
-            Max    = [math]::Round($sorted[-1], 2)
-            Warmup = [math]::Round(($results | Where-Object { $_.Tool -eq $group.Name -and $_.Round -eq 0 }).Seconds, 2)
+            Tool        = $_.Name
+            ScanMedian  = [math]::Round($scans[$middle], 2)
+            ScanMin     = [math]::Round($scans[0], 2)
+            ScanMax     = [math]::Round($scans[-1], 2)
+            TotalMedian = [math]::Round($totals[$middle], 2)
+            FirstScan   = [math]::Round($first.Scan, 2)
         }
-    } | Sort-Object Median | Format-Table
+    } | Sort-Object ScanMedian | Format-Table
 }
 finally {
     # The CSV files contain file names, so they must not stay behind.
