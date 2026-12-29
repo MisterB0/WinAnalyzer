@@ -11,6 +11,7 @@ mod layout;
 mod queue;
 mod scan;
 mod scene;
+mod search;
 mod tree;
 #[allow(unsafe_code)]
 mod win;
@@ -22,5 +23,6 @@ pub use cloud::layout_cloud;
 pub use file_type::FileType;
 pub use scan::{ScanError, ScanOptions, ScanResult, ScanStats, normalize_root, scan};
 pub use scene::{LabelText, PointKey, Scene, SceneBox, SceneLabel, ScenePoint, View, ViewOptions};
+pub use search::{SearchResult, search};
 pub use tree::{DirTotals, NodeId, Tree};
-pub use win::{animations_enabled, show_error, volume_used};
+pub use win::{Drive, animations_enabled, drives, prefers_german, show_error, volume_used};

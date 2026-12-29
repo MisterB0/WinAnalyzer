@@ -126,6 +126,11 @@ impl Tree {
         range.map(NodeId)
     }
 
+    /// All nodes in the order they were found, starting with the root.
+    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + use<> {
+        (0..to_u32(self.parents.len())).map(NodeId)
+    }
+
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         let parent = self.parents[id.index()];
         (parent != NONE).then_some(NodeId(parent))

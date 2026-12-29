@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
@@ -15,9 +15,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_ID_BOTH_DIR_INFO,
     FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileIdBothDirectoryInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, OPEN_EXISTING,
+    FileIdBothDirectoryInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetLogicalDrives,
+    GetVolumeInformationW, OPEN_EXISTING,
 };
 
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
@@ -140,6 +143,79 @@ fn unix_seconds(filetime: i64) -> u32 {
     const SECONDS_1601_TO_1970: i64 = 11_644_473_600;
     let seconds = filetime / 10_000_000 - SECONDS_1601_TO_1970;
     seconds.clamp(0, i64::from(u32::MAX)) as u32
+}
+
+/// A drive that can be scanned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    /// Like `C:\`.
+    pub path: PathBuf,
+    /// Name given by the user, often empty.
+    pub label: String,
+    pub total: u64,
+    pub free: u64,
+}
+
+/// Lists all drives with a readable medium. May take seconds if a network drive is unreachable.
+pub fn drives() -> Vec<Drive> {
+    let mut old_mode = 0;
+    // Without this, Windows asks for a disk when a card reader is empty.
+    // SAFETY: the pointer refers to a live variable.
+    unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old_mode) };
+    // SAFETY: has no preconditions.
+    let present = unsafe { GetLogicalDrives() };
+    let drives = (0..26)
+        .filter(|i| present >> i & 1 == 1)
+        .filter_map(|i| {
+            let path = PathBuf::from(format!("{}:\\", char::from(b'A' + i)));
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let (mut total, mut free) = (0, 0);
+            // SAFETY: the path is zero-terminated and both pointers refer to live variables.
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(wide.as_ptr(), ptr::null_mut(), &mut total, &mut free)
+            };
+            if ok == 0 || total == 0 {
+                return None;
+            }
+            let mut label = [0u16; 261];
+            // SAFETY: the path is zero-terminated, the buffer is as long as stated, and all
+            // other results are optional.
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    wide.as_ptr(),
+                    label.as_mut_ptr(),
+                    label.len() as u32,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            let length = label.iter().position(|&c| c == 0).unwrap_or(0);
+            Some(Drive {
+                path,
+                label: if ok == 0 {
+                    String::new()
+                } else {
+                    String::from_utf16_lossy(&label[..length])
+                },
+                total,
+                free,
+            })
+        })
+        .collect();
+    // SAFETY: restores the mode from above. The previous value is not needed.
+    unsafe { SetThreadErrorMode(old_mode, ptr::null_mut()) };
+    drives
+}
+
+/// Whether Windows is displayed in German.
+pub fn prefers_german() -> bool {
+    const PRIMARY_LANGUAGE: u16 = 0x3ff;
+    const GERMAN: u16 = 0x07;
+    // SAFETY: has no preconditions.
+    unsafe { GetUserDefaultUILanguage() & PRIMARY_LANGUAGE == GERMAN }
 }
 
 /// Used bytes of the volume that contains the directory `path`.
@@ -364,6 +440,17 @@ mod tests {
         assert_eq!(unix_seconds(0), 0);
         assert_eq!(unix_seconds(116_444_736_010_000_000), 1);
         assert_eq!(unix_seconds(i64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn system_drive_is_listed() {
+        let drives = drives();
+        let system = std::env::var("SystemDrive").unwrap();
+        let path = PathBuf::from(format!("{system}\\"));
+        let drive = drives.iter().find(|d| d.path == path).unwrap();
+        assert!(drive.total > drive.free && drive.free > 0);
+        assert!(drives.iter().all(|d| d.total > 0));
+        prefers_german(); // must not crash, the answer depends on the computer
     }
 
     #[test]
