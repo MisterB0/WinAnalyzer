@@ -43,7 +43,8 @@ try {
     $zip = "dist\$name.zip"
     Compress-Archive -Force $folder $zip
     $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-    "$hash  $name.zip" | Set-Content "$zip.sha256"
+    # Unix line ending, because sha256sum takes a carriage return for a part of the name.
+    "$hash  $name.zip`n" | Set-Content -NoNewline "$zip.sha256"
     "$zip, $([math]::Round((Get-Item $zip).Length / 1MB, 1)) MB, $hash"
 }
 finally { Pop-Location }
