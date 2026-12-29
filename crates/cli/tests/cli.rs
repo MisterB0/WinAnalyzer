@@ -75,12 +75,11 @@ fn closed_pipe() {
     assert_eq!(output.status.code(), Some(0));
 }
 
-#[test]
-fn unavailable_threads_give_an_error_instead_of_hanging() {
+/// Runs with a stack size per thread that exhausts the 128 TiB address space.
+fn run_with_stack(stack: &str) -> (Option<i32>, String) {
     let tmp = tempdir().unwrap();
     let mut child = command(tmp.path(), &["--threads", "8"])
-        // No thread can get a stack this large, so every spawn fails.
-        .env("RUST_MIN_STACK", "40000000000000")
+        .env("RUST_MIN_STACK", stack)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -94,9 +93,21 @@ fn unavailable_threads_give_an_error_instead_of_hanging() {
         sleep(Duration::from_millis(20));
     }
     let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("cannot start"), "{stderr}");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), stderr)
+}
+
+#[test]
+fn continues_when_only_some_threads_start() {
+    let (code, stderr) = run_with_stack("40000000000000");
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[test]
+fn reports_when_no_thread_starts() {
+    let (code, stderr) = run_with_stack("200000000000000");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("cannot start reader threads"), "{stderr}");
 }
 
 #[test]
