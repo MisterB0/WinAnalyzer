@@ -3,7 +3,7 @@
 //! Positions are `f32` relative to the opened folder: `(world - origin) / scale`.
 //! The shader evaluates the same motion as [`Animation::point_at`].
 
-use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -52,6 +52,8 @@ pub struct Motion {
     pub spread: f32,
     pub source: Option<Disc>,
 }
+
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IdHasher>>;
 
 pub struct Animation {
     pub origin: [f64; 3],
@@ -155,11 +157,13 @@ impl Animation {
 
         let mut points = Vec::with_capacity(scene.points.len());
         let mut latest = 0.0f32;
+        let mut kept = vec![false; old_index.len()];
         for p in &scene.points {
             let seed = random(p.key);
             let mut delay = seed * motion.spread;
             let mut from_radius = length(p.radius);
             let from = if let Some(&i) = old_index.get(&p.key) {
+                kept[i] = true;
                 let (pos, radius) = self.point_at(i, now);
                 from_radius = length(radius);
                 // Points still waiting to set off must not start waiting anew.
@@ -169,9 +173,10 @@ impl Animation {
                 }
                 local(pos)
             } else if let Some(disc) = motion.source.filter(|_| !p.dimmed) {
-                let angle = random((p.key, 1)) * std::f32::consts::TAU;
-                let distance = disc.inner + (disc.outer - disc.inner) * random((p.key, 2)).sqrt();
-                let height = disc.height + 0.04 * (random((p.key, 3)) - 0.5);
+                let angle = random((p.key, 1u32)) * std::f32::consts::TAU;
+                let distance =
+                    disc.inner + (disc.outer - disc.inner) * random((p.key, 2u32)).sqrt();
+                let height = disc.height + 0.04 * (random((p.key, 3u32)) - 0.5);
                 [angle.cos() * distance, height, angle.sin() * distance]
             } else {
                 from_radius = 0.0;
@@ -190,10 +195,8 @@ impl Animation {
             });
         }
         if let Some(old) = &old {
-            let kept: std::collections::HashSet<PointKey> =
-                scene.points.iter().map(|p| p.key).collect();
             for (i, p) in old.points.iter().enumerate() {
-                if kept.contains(&p.key) {
+                if kept[i] {
                     continue;
                 }
                 let (pos, radius) = self.point_at(i, now);
@@ -319,8 +322,8 @@ struct Homes {
 
 impl Homes {
     fn new(scene: Option<&BoxScene>) -> Homes {
-        let mut places: HashMap<_, _> = HashMap::new();
-        let mut parents = HashMap::new();
+        let mut places: HashMap<_, _> = HashMap::default();
+        let mut parents = HashMap::default();
         if let Some(scene) = scene {
             for b in &scene.boxes {
                 places.insert(b.dir, b.center);
@@ -349,11 +352,40 @@ impl Homes {
 }
 
 /// The same number from 0 to 1 every time for the same value.
-fn random(value: impl std::hash::Hash) -> f32 {
-    use std::hash::{DefaultHasher, Hasher};
-    let mut hasher = DefaultHasher::new();
+fn random(value: impl Hash) -> f32 {
+    let mut hasher = IdHasher::default();
     value.hash(&mut hasher);
     (hasher.finish() >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Mixes small integers. Scenes hold 100,000 of them, for which the default hasher takes long
+/// enough to be noticed. Nobody can choose the ids to cause collisions on purpose.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte.into());
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n.into());
+    }
+
+    fn write_isize(&mut self, n: isize) {
+        self.write_u64(n as u64);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        let mixed = (self.0 ^ (self.0 >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        mixed ^ (mixed >> 32)
+    }
 }
 
 #[cfg(test)]
@@ -520,6 +552,37 @@ mod tests {
         let b = s.boxes.iter().find(|b| b.dir == s.focus).unwrap();
         for (i, p) in s.points.iter().enumerate().filter(|(_, p)| !p.dimmed) {
             assert!(close(a.point_at(i, 9.0).0, p.pos, b.half[0] * 1e-4));
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement"]
+    fn retarget_speed() {
+        let mut t = Tree::new(std::path::Path::new(r"\\?\C:\"));
+        let mut b = DirBatch::new();
+        for i in 0..1000 {
+            let name: Vec<u16> = format!("d{i}").encode_utf16().collect();
+            b.push(&name, EntryKind::Dir, 0, 0, 0);
+        }
+        t.insert(Tree::ROOT, &b);
+        for dir in t.children(Tree::ROOT).collect::<Vec<_>>() {
+            let mut b = DirBatch::new();
+            for i in 0..150u64 {
+                let name: Vec<u16> = format!("{i}.rs").encode_utf16().collect();
+                b.push(&name, EntryKind::File, 1000 + i, 1000 + i, 0);
+            }
+            t.insert(dir, &b);
+        }
+        let scenes = [
+            scene(&t, Tree::ROOT, 100_000),
+            scene(&t, Tree::ROOT, 50_000),
+        ];
+        let mut a = Animation::new();
+        for i in 0..6 {
+            let next = scenes[i % 2].clone();
+            let started = std::time::Instant::now();
+            a.retarget(next, i as f64, &MOVE);
+            eprintln!("{} points: {:?}", a.instances().len(), started.elapsed());
         }
     }
 }

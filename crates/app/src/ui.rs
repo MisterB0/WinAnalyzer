@@ -381,7 +381,9 @@ impl App {
         if key != self.hover {
             self.hover = key;
             self.hover_text = None;
-            self.worker.hover(key);
+            if let Some(key) = key {
+                self.worker.hover(key);
+            }
         }
         let (Some(pointer), Some(point)) = (pointer, point) else {
             return;
@@ -959,22 +961,25 @@ mod tests {
     fn point_shows_its_name_and_opens_its_folder() {
         let mut h = Harness::new();
         let scene = h.app.animation.scene().unwrap().clone();
-        // The film in "big" is the largest of all files.
-        let (index, _) = scene
-            .points
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, p)| p.bytes)
-            .unwrap();
-        let now = h.app.started.elapsed().as_secs_f64();
-        let p = h.app.camera.project(h.app.animation.point_at(index, now).0);
-        let p = p.unwrap();
-        h.point_at(pos2(p.x as f32, p.y as f32));
+        // Folder names may cover some of the points, depending on the order of the scan.
+        let point = scene.points.iter().enumerate().find_map(|(i, p)| {
+            let at = h.app.camera.project(h.app.animation.point_at(i, 1e9).0)?;
+            h.point_at(pos2(at.x as f32, at.y as f32));
+            (h.app.hover == Some(p.key)).then_some(p)
+        });
+        let point = point.expect("all points are covered");
         h.until(|app| app.hover_text.is_some());
-        let hover = h.app.hover_text.clone().unwrap();
-        assert!(hover.title.starts_with("film.mp4"), "{}", hover.title);
+        let title = h.app.hover_text.clone().unwrap().title;
+        let name = match point.file_type {
+            FileType::Video => "film.mp4",
+            _ => "own.zip",
+        };
+        assert!(title.starts_with(name), "{title}");
+
+        let top = h.opened();
         h.click(h.pointer);
-        h.until_opened("big");
+        h.until(|app| app.pending.is_none() && app.info.as_ref().unwrap().crumbs.len() == 2);
+        assert_ne!(h.opened(), top);
     }
 
     #[test]

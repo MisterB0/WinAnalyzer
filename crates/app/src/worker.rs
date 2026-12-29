@@ -67,6 +67,7 @@ pub struct Update {
 
 struct Request {
     focus: NodeId,
+    /// Taken by the thread when it answers.
     hover: Option<PointKey>,
     quit: bool,
 }
@@ -115,8 +116,8 @@ impl Worker {
     }
 
     /// Asks for the name and location of a point.
-    pub fn hover(&self, key: Option<PointKey>) {
-        lock(&self.shared.request).hover = key;
+    pub fn hover(&self, key: PointKey) {
+        lock(&self.shared.request).hover = Some(key);
         self.shared.changed.notify_one();
     }
 
@@ -189,7 +190,7 @@ fn run(root: &Path, shared: &Shared) {
         publisher.publish(&result.tree, &result.stats, state.clone());
         let request = lock(&shared.request);
         // Holding the lock from the check to the wait means that no request can be missed.
-        if !request.quit && request.focus == publisher.focus && request.hover == publisher.hover {
+        if !request.quit && request.focus == publisher.focus && request.hover.is_none() {
             drop(
                 shared
                     .changed
@@ -206,7 +207,6 @@ struct Publisher<'a> {
     /// Bytes in use on the drive, if a whole drive is scanned.
     volume_used: Option<u64>,
     focus: NodeId,
-    hover: Option<PointKey>,
     last_scene: Option<Instant>,
     last_info: Option<Instant>,
 }
@@ -221,7 +221,6 @@ impl<'a> Publisher<'a> {
             shared,
             volume_used,
             focus: Tree::ROOT,
-            hover: None,
             last_scene: None,
             last_info: None,
         }
@@ -235,8 +234,8 @@ impl<'a> Publisher<'a> {
     /// Returns the folder the window wants to see.
     fn publish(&mut self, tree: &Tree, stats: &ScanStats, state: State) -> NodeId {
         let (focus, hover) = {
-            let request = lock(&self.shared.request);
-            (request.focus, request.hover)
+            let mut request = lock(&self.shared.request);
+            (request.focus, request.hover.take())
         };
         let scanning = state == State::Scanning;
         let moved = focus != self.focus;
@@ -249,9 +248,7 @@ impl<'a> Publisher<'a> {
             update.info = Some(self.info(tree, stats, focus, state));
             self.last_info = Some(Instant::now());
         }
-        if hover != self.hover {
-            update.hover = hover.map(|key| describe(tree, key));
-        }
+        update.hover = hover.map(|key| describe(tree, key));
         if due(self.last_scene, SCENE_INTERVAL) {
             let unread = self
                 .volume_used
@@ -265,7 +262,6 @@ impl<'a> Publisher<'a> {
             self.last_scene = Some(Instant::now());
         }
         self.focus = focus;
-        self.hover = hover;
 
         if update.scene.is_some() || update.info.is_some() || update.hover.is_some() {
             {
@@ -460,11 +456,26 @@ mod tests {
         );
 
         let key = first.scene.unwrap().points[0].key;
-        worker.hover(Some(key));
+        worker.hover(key);
         let hover = wait(&worker, |u| u.hover.is_some()).hover.unwrap();
         assert_eq!(hover.key, key);
         assert!(hover.title.starts_with("film.mp4"), "{}", hover.title);
         assert!(hover.path.ends_with("sub"), "{}", hover.path);
+    }
+
+    #[test]
+    fn asking_twice_gets_two_answers() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("film.mp4"), "x").unwrap();
+        let worker = start(tmp.path());
+        let first = wait(&worker, |u| {
+            state(u) == Some(&State::Done) && u.scene.is_some()
+        });
+        let key = first.scene.unwrap().points[0].key;
+        for _ in 0..2 {
+            worker.hover(key);
+            wait(&worker, |u| u.hover.is_some());
+        }
     }
 
     #[test]

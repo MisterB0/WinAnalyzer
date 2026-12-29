@@ -2,9 +2,27 @@
 
 See what takes up space on a Windows drive.
 
-WinAnalyzer is in early development. Today it is a fast command line scanner. The goal is a desktop app that shows your files as points in several 2D and 3D views, which you can explore by zooming in.
+WinAnalyzer is in early development. It consists of a desktop app that shows your files as points in nested boxes, and a fast command line scanner. More 2D and 3D views are planned.
 
-## Usage
+## Desktop app
+
+```
+winanalyzer-app C:
+```
+
+Files fly into the boxes of their folders while the scan is running. The more floor space a box has, the more disk space its folder occupies. Colors stand for file types. Without an argument, the app scans the system drive. The app is in German for now.
+
+| Input | Effect |
+|---|---|
+| Mouse wheel | Zoom. Opens the folder under the pointer, or closes it again |
+| Drag | Turn in 3D, move in 2D |
+| Drag with the right button | Move |
+| Click on a point, a name or a list entry | Open that folder |
+| Esc | Go up one folder |
+
+On large drives, small files are combined into one point per folder. Opening a folder splits it up again.
+
+## Command line
 
 ```
 winanalyzer C:
@@ -45,11 +63,12 @@ You need [Rust](https://rustup.rs) 1.95 or newer on Windows 10 or 11.
 cargo build --release
 ```
 
-The program is then at `target\release\winanalyzer.exe`.
+The programs are then at `target\release\winanalyzer-app.exe` and `target\release\winanalyzer.exe`.
 
 ## Project layout
 
 - `crates/core`: scanner and size tree, independent of any user interface
+- `crates/app`: the desktop app
 - `crates/cli`: the command line program
 - `prototype`: throwaway browser prototype of the planned views, with made-up data
 
