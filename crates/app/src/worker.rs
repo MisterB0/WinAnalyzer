@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use winanalyzer_core::{
-    BoxOptions, BoxScene, EntryKind, FileType, NodeId, PointKey, ScanOptions, ScanStats, Tree,
+    EntryKind, FileType, NodeId, PointKey, ScanOptions, ScanStats, Scene, Tree, ViewOptions,
     layout_boxes, normalize_root, scan, volume_used,
 };
 
@@ -60,7 +60,7 @@ pub struct Hover {
 /// What is new since the last call to [`Worker::take`].
 #[derive(Debug, Default)]
 pub struct Update {
-    pub scene: Option<Arc<BoxScene>>,
+    pub scene: Option<Arc<Scene>>,
     pub info: Option<Info>,
     pub hover: Option<Hover>,
 }
@@ -253,10 +253,12 @@ impl<'a> Publisher<'a> {
             let unread = self
                 .volume_used
                 .map_or(0, |used| used.saturating_sub(tree.allocated(Tree::ROOT)));
-            let options = BoxOptions {
+            let options = ViewOptions {
                 budget: POINT_BUDGET,
                 unread,
                 finished: !scanning,
+                flat: false,
+                now: 0,
             };
             update.scene = Some(Arc::new(layout_boxes(tree, focus, &options)));
             self.last_scene = Some(Instant::now());

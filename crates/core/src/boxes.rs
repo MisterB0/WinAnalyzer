@@ -1,11 +1,11 @@
 //! The "boxes" view: folders as nested boxes, files as points inside them.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 
 use crate::batch::EntryKind;
-use crate::file_type::FileType;
+use crate::detail::{Folder, Limits, choose, files_below, main_type, path_to, spread};
 use crate::layout::{Rect, split_ordered, squarify};
+use crate::scene::{PointKey, Scene, SceneBox, ScenePoint, View, ViewOptions};
 use crate::tree::{NodeId, Tree};
 
 /// Size of the root box in world units.
@@ -29,75 +29,15 @@ const MAX_FOLDERS: usize = 4_000;
 const MAX_SURROUNDING: usize = 200;
 const MAX_LABELS: usize = 40;
 
-/// Identifies a point across scenes, so that it can move from its old to its new place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PointKey {
-    File(NodeId),
-    /// Stands for everything in and below a folder that has no point of its own.
-    Rest(NodeId),
-}
-
-#[derive(Clone, Debug)]
-pub struct ScenePoint {
-    pub key: PointKey,
-    /// The folder whose box contains the point.
-    pub dir: NodeId,
-    pub file_type: FileType,
-    pub bytes: u64,
-    /// Number of files the point stands for.
-    pub count: u64,
-    pub pos: [f64; 3],
-    pub radius: f64,
-    /// Outside of the opened folder.
-    pub dimmed: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct SceneBox {
-    pub dir: NodeId,
-    pub parent: Option<NodeId>,
-    /// 0 for the opened folder, positive inside of it, negative around it.
-    pub level: i32,
-    pub center: [f64; 3],
-    pub half: [f64; 3],
-    pub bytes: u64,
-    /// Set for the largest direct subfolders of the opened folder.
-    pub label: Option<String>,
-}
-
-/// Everything needed to draw the view. Independent of the tree it was made from.
-#[derive(Clone, Debug)]
-pub struct BoxScene {
-    pub focus: NodeId,
-    pub points: Vec<ScenePoint>,
-    pub boxes: Vec<SceneBox>,
-    /// Center and half size of the space that has not been scanned yet.
-    pub unread: Option<([f64; 3], [f64; 3])>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct BoxOptions {
-    /// Maximum number of points, at least 1.
-    pub budget: usize,
-    /// Bytes known to be in use but not found yet. Ignored when `finished`.
-    pub unread: u64,
-    /// While `false`, folders keep their order so that boxes grow in place.
-    pub finished: bool,
-}
-
 /// Lays out `focus`, which must be a directory, and hints at its surroundings.
 ///
 /// The floor plan depends only on the tree and `options`, not on `focus`.
-pub fn layout_boxes(tree: &Tree, focus: NodeId, options: &BoxOptions) -> BoxScene {
+pub fn layout_boxes(tree: &Tree, focus: NodeId, options: &ViewOptions) -> Scene {
     let budget = options.budget.max(1);
     let mut boxes = Vec::new();
     let mut points = Vec::new();
 
-    let mut path = vec![focus];
-    while let Some(parent) = tree.parent(path[path.len() - 1]) {
-        path.push(parent);
-    }
-    path.reverse();
+    let path = path_to(tree, focus);
 
     // Walk down to the opened folder first: heights depend on its size.
     let mut area = WORLD;
@@ -151,79 +91,32 @@ pub fn layout_boxes(tree: &Tree, focus: NodeId, options: &BoxOptions) -> BoxScen
         }
     }
 
-    // Choose the folders to draw, largest first.
-    let max_folders = (budget / 20).clamp(1, MAX_FOLDERS);
     let min_side = area.min_side() * MIN_VISIBLE;
-    let mut folders: Vec<Folder> = Vec::new();
-    let mut queue = BinaryHeap::from([(tree.allocated(focus), Reverse(focus), 0, 0)]);
-    let mut areas = vec![area];
-    while let Some((bytes, Reverse(dir), area_index, parent)) = queue.pop() {
-        if folders.len() >= max_folders {
-            folders[parent].hide(bytes, files_below(tree, dir));
-            continue;
-        }
-        let rect = areas[area_index];
-        let level = if folders.is_empty() {
-            0
-        } else {
-            folders[parent].level + 1
-        };
-        let plan = FloorPlan::new(tree, dir, rect, options);
-        unread = unread.or(plan.unread);
-        let index = folders.len();
-        let mut folder = Folder {
-            dir,
-            rect,
-            level,
-            files_area: plan.files,
-            files: Vec::new(),
-            file_bytes: 0,
-            shown: 0,
-            hidden_bytes: 0,
-            hidden_files: 0,
-        };
-        for id in tree.children(dir) {
-            if tree.kind(id) == EntryKind::File {
-                folder.files.push(id);
-                folder.file_bytes += tree.allocated(id);
-            }
-        }
-        let mut planned_bytes = 0;
-        let mut planned_files = 0;
-        for (sub, rect) in plan.dirs {
-            planned_bytes += tree.allocated(sub);
-            planned_files += files_below(tree, sub);
-            if rect.min_side() >= min_side {
-                queue.push((tree.allocated(sub), Reverse(sub), areas.len(), index));
-                areas.push(rect);
-            } else {
-                folder.hide(tree.allocated(sub), files_below(tree, sub));
-            }
-        }
-        // Subfolders that are not even part of the floor plan.
-        folder.hide(
-            bytes - folder.file_bytes - planned_bytes,
-            files_below(tree, dir) - folder.files.len() as u64 - planned_files,
-        );
-        folders.push(folder);
-    }
-
-    // Every folder may need one point for its rest. Distribute what remains among the files.
-    let mut left = budget.saturating_sub(points.len() + folders.len());
-    folders[0].show(left.div_ceil(2), &mut left);
-    let total: u64 = folders[1..].iter().map(|f| f.file_bytes).sum();
-    let share = left as f64 / total.max(1) as f64;
-    for folder in &mut folders[1..] {
-        folder.show((folder.file_bytes as f64 * share) as usize, &mut left);
-    }
-    // Some folders have fewer files than their share, so go around once more.
-    for folder in &mut folders {
-        folder.show(usize::MAX, &mut left);
-    }
-
-    for folder in &mut folders {
-        boxes.push(space.folder(tree, folder.dir, folder.rect, folder.level));
-        folder.add_points(tree, &space, &mut points);
+    let limits = Limits {
+        points: budget.saturating_sub(points.len()).max(1),
+        folders: (budget / 20).clamp(1, MAX_FOLDERS),
+    };
+    let start = Place { area, files: area };
+    let folders = choose(
+        tree,
+        focus,
+        start,
+        &limits,
+        None,
+        |dir, place: &mut Place| {
+            let plan = FloorPlan::new(tree, dir, place.area, options);
+            unread = unread.or(plan.unread);
+            place.files = plan.files;
+            plan.dirs
+                .into_iter()
+                .filter(|(_, area)| area.min_side() >= min_side)
+                .map(|(dir, area)| (dir, Place { area, files: area }))
+                .collect()
+        },
+    );
+    for folder in &folders {
+        boxes.push(space.folder(tree, folder.dir, folder.place.area, folder.level));
+        space.points(tree, folder, &mut points);
     }
 
     let mut labels: Vec<&mut SceneBox> = boxes.iter_mut().filter(|b| b.level == 1).collect();
@@ -232,16 +125,23 @@ pub fn layout_boxes(tree: &Tree, focus: NodeId, options: &BoxOptions) -> BoxScen
         b.label = Some(tree.name(b.dir).to_string_lossy().into_owned());
     }
 
-    BoxScene {
+    Scene {
+        view: View::Boxes,
+        flat: options.flat,
         focus,
+        center: space.block(area, 0).0,
+        size: space.size,
+        labels: Vec::new(),
         points,
         boxes,
         unread: unread.map(|rect| space.block(rect, 1 - (path.len() - 1) as i32)),
     }
 }
 
-fn files_below(tree: &Tree, dir: NodeId) -> u64 {
-    tree.totals(dir).map_or(0, |t| t.files)
+struct Place {
+    area: Rect,
+    /// Part of the area that the folder's own files share.
+    files: Rect,
 }
 
 /// Areas for the contents of one folder.
@@ -255,7 +155,7 @@ struct FloorPlan {
 }
 
 impl FloorPlan {
-    fn new(tree: &Tree, dir: NodeId, area: Rect, options: &BoxOptions) -> FloorPlan {
+    fn new(tree: &Tree, dir: NodeId, area: Rect, options: &ViewOptions) -> FloorPlan {
         let inside = area.inset(GAP);
         let total = tree.allocated(dir);
         let mut known = inside;
@@ -307,60 +207,6 @@ impl FloorPlan {
     }
 }
 
-struct Folder {
-    dir: NodeId,
-    rect: Rect,
-    level: i32,
-    files_area: Rect,
-    files: Vec<NodeId>,
-    file_bytes: u64,
-    /// Number of files that get a point of their own.
-    shown: usize,
-    /// Contents of subfolders that are not drawn.
-    hidden_bytes: u64,
-    hidden_files: u64,
-}
-
-impl Folder {
-    fn hide(&mut self, bytes: u64, files: u64) {
-        self.hidden_bytes += bytes;
-        self.hidden_files += files;
-    }
-
-    /// Reserves up to `wanted` more points and takes them from `left`.
-    fn show(&mut self, wanted: usize, left: &mut usize) {
-        let more = wanted.min(self.files.len() - self.shown).min(*left);
-        self.shown += more;
-        *left -= more;
-    }
-
-    fn add_points(&mut self, tree: &Tree, space: &Space, points: &mut Vec<ScenePoint>) {
-        if 0 < self.shown && self.shown < self.files.len() {
-            self.files
-                .select_nth_unstable_by_key(self.shown, |&f| (Reverse(tree.allocated(f)), f));
-        }
-        let (shown, rest) = self.files.split_at(self.shown);
-        for &file in shown {
-            let bytes = tree.allocated(file);
-            points.push(ScenePoint {
-                key: PointKey::File(file),
-                dir: self.dir,
-                file_type: tree.file_type(file),
-                bytes,
-                count: 1,
-                pos: space.scatter(file, self.files_area, self.level),
-                radius: space.radius(bytes, self.files_area),
-                dimmed: false,
-            });
-        }
-        let bytes = self.hidden_bytes + rest.iter().map(|&f| tree.allocated(f)).sum::<u64>();
-        let files = self.hidden_files + rest.len() as u64;
-        if files > 0 {
-            points.push(space.rest(tree, self.dir, self.files_area, self.level, bytes, files));
-        }
-    }
-}
-
 /// Places things in three dimensions, relative to the size of the opened folder.
 struct Space {
     size: f64,
@@ -397,19 +243,28 @@ impl Space {
         }
     }
 
-    /// Spreads points evenly. A file keeps its place while its folder grows.
-    fn scatter(&self, id: NodeId, area: Rect, level: i32) -> [f64; 3] {
-        let (center, half) = self.block(area, level);
-        // Multiples of these numbers fill a cube evenly (the R3 sequence).
-        const STEPS: [f64; 3] = [
-            0.819_172_513_396_164_4,
-            0.671_043_606_703_789_2,
-            0.549_700_477_901_970_3,
-        ];
-        std::array::from_fn(|i| {
-            let share = (id.index() as f64 * STEPS[i]).fract();
-            center[i] + half[i] * 0.88 * (2.0 * share - 1.0)
-        })
+    fn points(&self, tree: &Tree, folder: &Folder<Place>, points: &mut Vec<ScenePoint>) {
+        let area = folder.place.files;
+        let (center, half) = self.block(area, folder.level);
+        for &file in folder.shown() {
+            let bytes = tree.allocated(file);
+            // A file keeps its place while its folder grows.
+            let share = spread(file);
+            points.push(ScenePoint {
+                key: PointKey::File(file),
+                dir: folder.dir,
+                file_type: tree.file_type(file),
+                bytes,
+                count: 1,
+                pos: std::array::from_fn(|i| center[i] + half[i] * 0.88 * (2.0 * share[i] - 1.0)),
+                radius: self.radius(bytes, area),
+                dimmed: false,
+            });
+        }
+        let (bytes, files) = folder.rest(tree);
+        if files > 0 {
+            points.push(self.rest(tree, folder.dir, area, folder.level, bytes, files));
+        }
     }
 
     fn radius(&self, bytes: u64, area: Rect) -> f64 {
@@ -427,17 +282,10 @@ impl Space {
         bytes: u64,
         count: u64,
     ) -> ScenePoint {
-        let by_type = tree
-            .totals(dir)
-            .map_or([0; FileType::COUNT], |t| t.allocated_by_type);
-        let file_type = FileType::ALL
-            .into_iter()
-            .max_by_key(|&t| by_type[t as usize])
-            .unwrap_or(FileType::Other);
         ScenePoint {
             key: PointKey::Rest(dir),
             dir,
-            file_type,
+            file_type: main_type(tree, dir),
             bytes,
             count,
             pos: self.block(area, level).0,
@@ -453,10 +301,12 @@ mod tests {
     use crate::batch::DirBatch;
     use std::path::Path;
 
-    const DONE: BoxOptions = BoxOptions {
+    const DONE: ViewOptions = ViewOptions {
         budget: 1000,
         unread: 0,
         finished: true,
+        flat: false,
+        now: 0,
     };
 
     fn insert(tree: &mut Tree, dir: NodeId, entries: &[(&str, EntryKind, u64)]) {
@@ -501,7 +351,7 @@ mod tests {
         t
     }
 
-    fn all_finite(scene: &BoxScene) -> bool {
+    fn all_finite(scene: &Scene) -> bool {
         let boxes = scene
             .boxes
             .iter()
@@ -520,7 +370,7 @@ mod tests {
             let s = layout_boxes(
                 &t,
                 Tree::ROOT,
-                &BoxOptions {
+                &ViewOptions {
                     finished,
                     unread: 900,
                     ..DONE
@@ -555,7 +405,7 @@ mod tests {
         let t = sample();
         for budget in [1, 5, 20, 40, 64] {
             for focus in [Tree::ROOT, child(&t, Tree::ROOT, "a")] {
-                let s = layout_boxes(&t, focus, &BoxOptions { budget, ..DONE });
+                let s = layout_boxes(&t, focus, &ViewOptions { budget, ..DONE });
                 assert!(s.points.len() <= budget, "{} > {budget}", s.points.len());
                 assert!(!s.points.is_empty());
             }
@@ -567,7 +417,7 @@ mod tests {
         let t = sample();
         for budget in [1, 5, 20, 40, 1000] {
             for focus in [Tree::ROOT, child(&t, Tree::ROOT, "b")] {
-                let s = layout_boxes(&t, focus, &BoxOptions { budget, ..DONE });
+                let s = layout_boxes(&t, focus, &ViewOptions { budget, ..DONE });
                 let bright = || s.points.iter().filter(|p| !p.dimmed);
                 assert_eq!(bright().map(|p| p.bytes).sum::<u64>(), t.allocated(focus));
                 assert_eq!(
@@ -582,7 +432,7 @@ mod tests {
     fn largest_files_become_points_first() {
         let t = sample();
         let a = child(&t, Tree::ROOT, "a");
-        let s = layout_boxes(&t, a, &BoxOptions { budget: 20, ..DONE });
+        let s = layout_boxes(&t, a, &ViewOptions { budget: 20, ..DONE });
         let shown: Vec<u64> = s
             .points
             .iter()
@@ -603,14 +453,14 @@ mod tests {
         let from_root = layout_boxes(&t, Tree::ROOT, &DONE);
         let from_b = layout_boxes(&t, b, &DONE);
         assert_eq!(from_b.focus, b);
-        let place = |s: &BoxScene, key| {
+        let place = |s: &Scene, key| {
             let p = s.points.iter().find(|p| p.key == key).unwrap();
             [p.pos[0], p.pos[2]]
         };
         for p in from_b.points.iter().filter(|p| !p.dimmed) {
             assert_eq!(place(&from_root, p.key), [p.pos[0], p.pos[2]]);
         }
-        let level = |s: &BoxScene, dir| s.boxes.iter().find(|x| x.dir == dir).unwrap().level;
+        let level = |s: &Scene, dir| s.boxes.iter().find(|x| x.dir == dir).unwrap().level;
         assert_eq!((level(&from_root, b), level(&from_b, b)), (1, 0));
         assert_eq!(level(&from_b, Tree::ROOT), -1);
     }
@@ -672,7 +522,7 @@ mod tests {
     fn unread_area_shrinks() {
         let t = sample();
         let area = |unread| {
-            let options = BoxOptions {
+            let options = ViewOptions {
                 finished: false,
                 unread,
                 ..DONE
@@ -683,7 +533,7 @@ mod tests {
         assert!(area(90_000) > area(20_000) && area(20_000) > 0.0);
         assert_eq!(area(0), 0.0);
         assert!(
-            layout_boxes(&t, Tree::ROOT, &BoxOptions { unread: 9, ..DONE })
+            layout_boxes(&t, Tree::ROOT, &ViewOptions { unread: 9, ..DONE })
                 .unread
                 .is_none()
         );
@@ -694,7 +544,7 @@ mod tests {
         use EntryKind::*;
         let mut t = Tree::new(Path::new(r"\\?\C:\"));
         for unread in [0, 5] {
-            let options = BoxOptions {
+            let options = ViewOptions {
                 finished: false,
                 unread,
                 ..DONE
@@ -708,7 +558,7 @@ mod tests {
         );
         for focus in [Tree::ROOT, child(&t, Tree::ROOT, "d")] {
             for finished in [true, false] {
-                let s = layout_boxes(&t, focus, &BoxOptions { finished, ..DONE });
+                let s = layout_boxes(&t, focus, &ViewOptions { finished, ..DONE });
                 assert!(all_finite(&s));
                 assert!(s.boxes.iter().any(|b| b.dir == focus && b.half[0] > 0.0));
             }
@@ -718,7 +568,7 @@ mod tests {
     #[test]
     fn same_input_same_scene() {
         let t = sample();
-        let options = BoxOptions { budget: 30, ..DONE };
+        let options = ViewOptions { budget: 30, ..DONE };
         let make = || format!("{:?}", layout_boxes(&t, Tree::ROOT, &options));
         assert_eq!(make(), make());
     }
@@ -738,10 +588,11 @@ mod tests {
             let s = layout_boxes(
                 &t,
                 Tree::ROOT,
-                &BoxOptions {
+                &ViewOptions {
                     budget: 10_000,
                     finished,
                     unread: 0,
+                    ..DONE
                 },
             );
             assert!(s.points.len() <= 10_000 && s.points.len() > 4_000);

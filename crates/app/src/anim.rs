@@ -7,7 +7,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use winanalyzer_core::{BoxScene, NodeId, PointKey};
+use winanalyzer_core::{NodeId, PointKey, Scene};
 
 /// One point as the graphics card sees it.
 #[repr(C)]
@@ -62,7 +62,7 @@ pub struct Animation {
     pub version: u64,
     pub started: f64,
     pub duration: f32,
-    scene: Option<Arc<BoxScene>>,
+    scene: Option<Arc<Scene>>,
     points: Vec<PointInstance>,
     boxes: Vec<BoxInstance>,
     end: f64,
@@ -83,7 +83,7 @@ impl Animation {
         }
     }
 
-    pub fn scene(&self) -> Option<&Arc<BoxScene>> {
+    pub fn scene(&self) -> Option<&Arc<Scene>> {
         self.scene.as_ref()
     }
 
@@ -134,14 +134,8 @@ impl Animation {
     }
 
     /// Heads for a new scene from wherever everything is at the moment.
-    pub fn retarget(&mut self, scene: Arc<BoxScene>, now: f64, motion: &Motion) {
-        let focus = scene
-            .boxes
-            .iter()
-            .find(|b| b.dir == scene.focus)
-            .expect("the opened folder always has a box");
-        let origin = focus.center;
-        let scale = (focus.half[0] * focus.half[2]).sqrt() * 2.0;
+    pub fn retarget(&mut self, scene: Arc<Scene>, now: f64, motion: &Motion) {
+        let (origin, scale) = (scene.center, scene.size);
         let local = |p: [f64; 3]| -> [f32; 3] {
             std::array::from_fn(|i| ((p[i] - origin[i]) / scale) as f32)
         };
@@ -321,7 +315,7 @@ struct Homes {
 }
 
 impl Homes {
-    fn new(scene: Option<&BoxScene>) -> Homes {
+    fn new(scene: Option<&Scene>) -> Homes {
         let mut places: HashMap<_, _> = HashMap::default();
         let mut parents = HashMap::default();
         if let Some(scene) = scene {
@@ -391,7 +385,7 @@ impl Hasher for IdHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winanalyzer_core::{BoxOptions, DirBatch, EntryKind, Tree, layout_boxes};
+    use winanalyzer_core::{DirBatch, EntryKind, Tree, ViewOptions, layout_boxes};
 
     fn tree() -> Tree {
         let mut t = Tree::new(std::path::Path::new(r"\\?\C:\"));
@@ -418,11 +412,13 @@ mod tests {
         t
     }
 
-    fn scene(tree: &Tree, focus: NodeId, budget: usize) -> Arc<BoxScene> {
-        let options = BoxOptions {
+    fn scene(tree: &Tree, focus: NodeId, budget: usize) -> Arc<Scene> {
+        let options = ViewOptions {
             budget,
             unread: 0,
             finished: true,
+            flat: false,
+            now: 0,
         };
         Arc::new(layout_boxes(tree, focus, &options))
     }
@@ -461,7 +457,7 @@ mod tests {
         let mut a = Animation::new();
         a.retarget(root.clone(), 0.0, &MOVE);
         a.retarget(inner.clone(), 0.6, &MOVE);
-        let key = |s: &BoxScene, i: usize| s.points[i].key;
+        let key = |s: &Scene, i: usize| s.points[i].key;
         let before: Vec<_> = (0..inner.points.len())
             .map(|i| (key(&inner, i), a.point_at(i, 0.9)))
             .collect();
@@ -544,6 +540,8 @@ mod tests {
             shrink(&mut b.center, 40.0);
             shrink(&mut b.half, 0.0);
         }
+        shrink(&mut s.center, 40.0);
+        s.size *= 1e-9;
         for p in &mut s.points {
             shrink(&mut p.pos, 40.0);
         }

@@ -292,7 +292,7 @@ mod tests {
     use super::*;
     use crate::anim::Motion;
     use crate::camera::{Camera, Pose};
-    use winanalyzer_core::{BoxOptions, DirBatch, EntryKind, Tree, layout_boxes};
+    use winanalyzer_core::{DirBatch, EntryKind, Tree, ViewOptions, layout_boxes};
 
     const SIZE: u32 = 256;
 
@@ -303,10 +303,12 @@ mod tests {
         let name: Vec<u16> = "film.mp4".encode_utf16().collect();
         batch.push(&name, EntryKind::File, 5000, 5000, 0);
         tree.insert(Tree::ROOT, &batch);
-        let options = BoxOptions {
+        let options = ViewOptions {
             budget: 10,
             unread: 0,
             finished: true,
+            flat: false,
+            now: 0,
         };
         let scene = Arc::new(layout_boxes(&tree, Tree::ROOT, &options));
         let mut animation = Animation::new();
