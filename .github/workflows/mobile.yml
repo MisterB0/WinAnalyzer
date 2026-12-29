@@ -35,15 +35,12 @@ jobs:
         working-directory: mobile
 
   ios:
-    runs-on: macos-latest
+    # The official size of photos needs the SDK of iOS 27.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.95 --profile minimal --target aarch64-apple-ios
-      - name: Choose the newest Xcode
-        run: |
-          ls -d /Applications/Xcode*.app
-          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
-          xcodebuild -version -sdk iphoneos | head -5
+      - run: xcodebuild -version -sdk iphoneos
       - name: Install Flutter
         run: |
           git clone --quiet --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
