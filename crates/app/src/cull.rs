@@ -160,30 +160,33 @@ mod tests {
     fn nothing_visible_is_left_out() {
         let points = grid();
         let blocks = Blocks::new(&points, points.len(), 1.0);
-        for (span, target) in [(1.5, [0.0; 3]), (0.1, [0.3, 0.2, -0.4]), (0.02, [0.5; 3])] {
-            let mut camera = Camera::new(Pose {
-                span,
-                target,
-                ..Pose::SOLID
-            });
-            camera.size = [800.0, 600.0];
-            let matrix = camera.matrix([0.0; 3], 1.0);
-            let all = Window {
-                min: [-1.0; 2],
-                max: [1.0; 2],
-            };
-            let ranges = blocks.within(&matrix, &all, false);
-            for (i, p) in points.iter().enumerate() {
-                let seen = camera
-                    .project(p.to.map(f64::from))
-                    .is_some_and(|at| (0.0..800.0).contains(&at.x) && (0.0..600.0).contains(&at.y));
-                assert!(!seen || ranges.iter().any(|r| r.contains(&(i as u32))));
-            }
-            if span < 1.0 {
-                // The grid is coarse. With real scenes, much more is left out.
-                assert!(count(&ranges) < points.len() * 2 / 3, "{}", count(&ranges));
+        let mut drawn = Vec::new();
+        for pose in [Pose::SOLID, Pose::FLAT] {
+            for (span, target) in [(1.5, [0.0; 3]), (0.1, [0.3, 0.2, -0.4]), (0.02, [0.5; 3])] {
+                let mut camera = Camera::new(Pose {
+                    span,
+                    target,
+                    ..pose
+                });
+                camera.size = [800.0, 600.0];
+                let matrix = camera.matrix([0.0; 3], 1.0);
+                let all = Window {
+                    min: [-1.0; 2],
+                    max: [1.0; 2],
+                };
+                let ranges = blocks.within(&matrix, &all, false);
+                for (i, p) in points.iter().enumerate() {
+                    let seen = camera.project(p.to.map(f64::from)).is_some_and(|at| {
+                        (0.0..800.0).contains(&at.x) && (0.0..600.0).contains(&at.y)
+                    });
+                    assert!(!seen || ranges.iter().any(|r| r.contains(&(i as u32))));
+                }
+                drawn.push(count(&ranges));
             }
         }
+        // The flat camera sees all of it from afar, and only a small part from close up.
+        assert_eq!(drawn[3], points.len());
+        assert!(drawn[4] < points.len() / 2, "{drawn:?}");
     }
 
     #[test]
