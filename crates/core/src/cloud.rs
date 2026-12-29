@@ -115,6 +115,8 @@ pub fn layout_cloud(tree: &Tree, focus: NodeId, options: &ViewOptions) -> Scene 
             }
         })
         .collect();
+    // Where names would overlap, the first one is shown.
+    labels.sort_by_key(|l| Reverse(l.bytes));
     if !options.flat && !labels.is_empty() {
         for (text, z) in [(LabelText::New, DEPTH), (LabelText::Old, -DEPTH)] {
             labels.push(SceneLabel {
@@ -256,6 +258,7 @@ mod tests {
             let of_type = |l: &&SceneLabel| l.text == LabelText::Type(t);
             s.labels.iter().find(of_type).unwrap()
         };
+        assert_eq!(s.labels[0].text, LabelText::Type(FileType::Code));
         assert_eq!(label(FileType::Video).bytes, 1600);
         assert!(
             !s.labels
