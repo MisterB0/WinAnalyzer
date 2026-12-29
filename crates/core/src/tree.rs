@@ -2,17 +2,18 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
 use crate::file_type::FileType;
+use crate::path::{SEPARATOR, from_units, to_units};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(u32);
 
 impl NodeId {
-    pub(crate) fn index(self) -> usize {
+    /// Position in the order of discovery. See [`Tree::node`].
+    pub fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -95,7 +96,7 @@ impl Tree {
 
     pub fn new(root_path: &Path) -> Tree {
         let mut tree = Tree::default();
-        let name: Vec<u16> = root_path.as_os_str().encode_wide().collect();
+        let name = to_units(root_path.as_os_str());
         tree.push_node(NONE, &name, EntryKind::Dir, 0, 0, 0);
         tree
     }
@@ -145,6 +146,12 @@ impl Tree {
         range
             .map(NodeId)
             .filter(|id| self.removed.is_empty() || !self.removed.contains(&id.0))
+    }
+
+    /// The inverse of [`NodeId::index`]. `None` if there is no such node or it was removed.
+    pub fn node(&self, index: usize) -> Option<NodeId> {
+        let id = NodeId(u32::try_from(index).ok()?);
+        (index < self.parents.len() && !self.is_removed(id)).then_some(id)
     }
 
     /// All nodes in the order they were found, starting with the root.
@@ -199,11 +206,11 @@ impl Tree {
 
     /// The name exactly as stored on disk. For the root this is the full path.
     pub fn name(&self, id: NodeId) -> OsString {
-        OsString::from_wide(self.name_units(id))
+        from_units(self.name_units(id))
     }
 
     pub fn path(&self, id: NodeId) -> PathBuf {
-        PathBuf::from(OsString::from_wide(&self.path_units(id)))
+        PathBuf::from(from_units(&self.path_units(id)))
     }
 
     pub fn kind(&self, id: NodeId) -> EntryKind {
@@ -304,8 +311,6 @@ impl Tree {
         file_type
     }
 }
-
-const SEPARATOR: u16 = b'\\' as u16;
 
 fn to_u32(n: usize) -> u32 {
     u32::try_from(n).expect("more than 4 billion entries")

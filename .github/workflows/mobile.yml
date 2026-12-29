@@ -1,0 +1,52 @@
+name: Mobile
+
+on:
+  push:
+    paths: ["mobile/**", "crates/core/**", "crates/mobile/**", "Cargo.*", ".github/workflows/mobile.yml"]
+  pull_request:
+    paths: ["mobile/**", "crates/core/**", "crates/mobile/**", "Cargo.*", ".github/workflows/mobile.yml"]
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.50.2
+  RUSTUP_TOOLCHAIN: "1.95"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.95 --profile minimal --component clippy
+      - run: cargo clippy -p winanalyzer-mobile --all-targets --locked -- -D warnings
+      - run: cargo test -p winanalyzer-mobile --locked
+      - name: Install Flutter
+        run: |
+          git clone --quiet --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - run: flutter pub get --enforce-lockfile
+        working-directory: mobile
+      - run: dart format --output none --set-exit-if-changed lib test hook
+        working-directory: mobile
+      - run: flutter analyze
+        working-directory: mobile
+      - run: flutter test
+        working-directory: mobile
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.95 --profile minimal --target aarch64-apple-ios
+      - name: Choose the newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          xcodebuild -version -sdk iphoneos | head -5
+      - name: Install Flutter
+        run: |
+          git clone --quiet --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - run: flutter build ios --release --no-codesign
+        working-directory: mobile

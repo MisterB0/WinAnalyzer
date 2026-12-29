@@ -1,10 +1,8 @@
 //! Runs a scan: reader threads list directories, the calling thread builds the tree.
 
-use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -12,8 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
+use crate::path::{SEPARATOR, to_units};
 use crate::queue::{Job, JobQueue};
 use crate::tree::{NodeId, Tree};
+#[cfg(not(windows))]
+use crate::unix::{DirReader, lower_thread_priority};
+#[cfg(windows)]
 use crate::win::{DirReader, lower_thread_priority};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -80,7 +82,7 @@ impl fmt::Display for ScanError {
                 write!(f, "access to {} was denied", path.display())
             }
             ScanError::RootUnreadable(path, ReadStatus::Failed(code)) => {
-                write!(f, "cannot read {} (Windows error {code})", path.display())
+                write!(f, "cannot read {} (error {code})", path.display())
             }
             ScanError::RootUnreadable(path, _) => write!(f, "cannot read {}", path.display()),
             ScanError::InvalidPath(error) => write!(f, "invalid path: {error}"),
@@ -118,7 +120,7 @@ pub fn scan(
     let queue = JobQueue::default();
     queue.push_all(vec![Job {
         dir: Tree::ROOT,
-        path: full.as_os_str().encode_wide().collect(),
+        path: to_units(full.as_os_str()),
     }]);
 
     thread::scope(|scope| {
@@ -221,8 +223,6 @@ impl Drop for CloseOnDrop<'_> {
     }
 }
 
-const SEPARATOR: u16 = b'\\' as u16;
-
 fn join(dir: &[u16], name: &[u16]) -> Vec<u16> {
     let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
     path.extend_from_slice(dir);
@@ -233,9 +233,15 @@ fn join(dir: &[u16], name: &[u16]) -> Vec<u16> {
     path
 }
 
-/// Makes a path absolute and gives it the `\\?\` prefix, which lifts the 260 character limit.
+#[cfg(not(windows))]
 pub fn normalize_root(root: &Path) -> io::Result<PathBuf> {
-    let units: Vec<u16> = root.as_os_str().encode_wide().collect();
+    std::path::absolute(root)
+}
+
+/// Makes a path absolute and gives it the `\\?\` prefix, which lifts the 260 character limit.
+#[cfg(windows)]
+pub fn normalize_root(root: &Path) -> io::Result<PathBuf> {
+    let units = to_units(root.as_os_str());
     // Windows reads a bare "C:" as the current folder on that drive. People mean the drive.
     let absolute = if units.len() == 2 && units[1] == u16::from(b':') {
         let mut drive = root.as_os_str().to_owned();
@@ -245,7 +251,7 @@ pub fn normalize_root(root: &Path) -> io::Result<PathBuf> {
         std::path::absolute(root)?
     };
 
-    let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let units = to_units(absolute.as_os_str());
     let starts_with = |prefix: &str| {
         units.len() >= prefix.len()
             && prefix
@@ -259,8 +265,8 @@ pub fn normalize_root(root: &Path) -> io::Result<PathBuf> {
     } else {
         (r"\\?\", &units[..])
     };
-    let mut full = OsString::from(prefix);
-    full.push(OsString::from_wide(rest));
+    let mut full = std::ffi::OsString::from(prefix);
+    full.push(crate::path::from_units(rest));
     Ok(PathBuf::from(full))
 }
 

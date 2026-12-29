@@ -1,0 +1,23 @@
+name: winanalyzer
+description: Shows what takes up the space on a phone, and deletes it.
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.14.2
+
+dependencies:
+  code_assets: ^2.2.0
+  ffi: ^2.1.0
+  flutter:
+    sdk: flutter
+  hooks: ^2.2.0
+  material_ui: ^1.1.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

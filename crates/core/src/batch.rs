@@ -16,7 +16,7 @@ pub enum ReadStatus {
     AccessDenied,
     /// Deleted between being listed and being read.
     Vanished,
-    /// Any other failure, with the Windows error code.
+    /// Any other failure, with the error code of the system.
     Failed(u32),
 }
 
