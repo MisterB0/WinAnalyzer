@@ -526,7 +526,7 @@ mod tests {
             wait(&worker, |u| {
                 u.scene.is_some() && (!finished || state(u) == Some(&State::Done))
             });
-            for view in [View::Cloud, View::Boxes] {
+            for view in [View::Cloud, View::Tree, View::Boxes] {
                 worker.arrange(Arrangement { view, ..BOXES });
                 wait(&worker, |u| {
                     u.scene.as_ref().is_some_and(|s| s.view == view)

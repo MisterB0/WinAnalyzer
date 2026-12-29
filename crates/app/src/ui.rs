@@ -1242,6 +1242,35 @@ mod tests {
     }
 
     #[test]
+    fn growing_tree_stays_in_view() {
+        for flat in [false, true] {
+            let windows = std::path::Path::new(r"C:\Windows");
+            let ctx = egui::Context::default();
+            let mut app = App::with_context(&ctx, windows.to_owned());
+            app.animate = false;
+            app.arrange(View::Tree, flat);
+            let mut h = Harness {
+                app,
+                ctx,
+                pointer: pos2(1.0, 1.0),
+                _folder: tempfile::tempdir().unwrap(),
+            };
+            h.until(|app| {
+                let grown = |s: &Arc<winanalyzer_core::Scene>| {
+                    s.view == View::Tree && s.points.len() > 2000
+                };
+                app.animation.scene().is_some_and(grown)
+            });
+            h.frame(vec![]);
+            for p in &h.app.animation.scene().unwrap().points {
+                let at = h.app.camera.project(p.pos).expect("behind the camera");
+                let inside = (0.0..988.0).contains(&at.x) && (100.0..760.0).contains(&at.y);
+                assert!(inside, "flat {flat}: {at:?}");
+            }
+        }
+    }
+
+    #[test]
     fn wheel_only_zooms_in_the_cloud() {
         let mut h = Harness::new();
         let top = h.opened();
