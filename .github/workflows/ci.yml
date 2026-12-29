@@ -25,5 +25,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.95 --profile minimal
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo build --release --locked

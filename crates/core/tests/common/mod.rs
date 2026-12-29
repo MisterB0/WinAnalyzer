@@ -21,7 +21,8 @@ pub struct Locked(PathBuf);
 impl Locked {
     pub fn new(dir: &Path) -> Self {
         let locked = Locked(dir.to_owned());
-        icacls(dir, "/inheritance:r");
+        // An explicit ban, for everyone (S-1-1-0), also holds for administrators.
+        icacls(dir, &["/deny", "*S-1-1-0:(RD)"]);
         assert!(std::fs::read_dir(dir).is_err(), "directory still readable");
         locked
     }
@@ -29,14 +30,14 @@ impl Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
-        icacls(&self.0, "/reset");
+        icacls(&self.0, &["/reset"]);
     }
 }
 
-fn icacls(dir: &Path, action: &str) {
+fn icacls(dir: &Path, action: &[&str]) {
     let output = Command::new("icacls")
         .arg(dir)
-        .arg(action)
+        .args(action)
         .output()
         .unwrap();
     assert!(output.status.success(), "icacls failed: {output:?}");
