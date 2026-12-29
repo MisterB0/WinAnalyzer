@@ -45,6 +45,15 @@ impl Pose {
     fn distance(&self) -> f64 {
         self.span / (self.fov / 2.0).tan()
     }
+
+    fn rebased(self, from: (Vec3, f64), to: (Vec3, f64)) -> Pose {
+        let ratio = to.1 / from.1;
+        Pose {
+            target: std::array::from_fn(|i| to.0[i] + (self.target[i] - from.0[i]) * ratio),
+            span: self.span * ratio,
+            ..self
+        }
+    }
 }
 
 pub fn dot(a: Vec3, b: Vec3) -> f64 {
@@ -197,13 +206,13 @@ impl Camera {
 
     /// Keeps the picture while the world is replaced: what was around `from` is now around `to`.
     pub fn rebase(&mut self, from: (Vec3, f64), to: (Vec3, f64)) {
-        let ratio = to.1 / from.1;
-        for pose in [&mut self.pose, &mut self.goal] {
-            for i in 0..3 {
-                pose.target[i] = to.0[i] + (pose.target[i] - from.0[i]) * ratio;
-            }
-            pose.span *= ratio;
-        }
+        self.pose = self.pose.rebased(from, to);
+        self.goal = self.goal.rebased(from, to);
+    }
+
+    /// Like [`Camera::rebase`], but moves there smoothly.
+    pub fn follow(&mut self, from: (Vec3, f64), to: (Vec3, f64)) {
+        self.goal = self.goal.rebased(from, to);
     }
 
     /// Looks from the direction of `pose`, but keeps the place and the distance.

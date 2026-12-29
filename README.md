@@ -25,7 +25,8 @@ Without an argument, the app scans the system drive. The app is in German for no
 | Mouse wheel | Zoom. In boxes and tree, opens the folder under the pointer or closes it again |
 | Drag | Turn in 3D, move in 2D |
 | Drag with the right button | Move |
-| Click on a point, a name or a list entry | Open that folder |
+| Click on a point, a folder name or a list entry | Open that folder |
+| Click on a file type | Highlight files of that type |
 | Esc | Go up one folder |
 
 On large drives, small files are combined into one point per folder. Opening a folder splits it up again. If your computer cannot keep up, WinAnalyzer reduces the number of points.

@@ -186,6 +186,9 @@ impl Animation {
                 let waiting = self.started + f64::from(self.points[i].delay) - now;
                 if waiting > 0.0 {
                     delay = waiting as f32;
+                } else if motion.source.is_some() {
+                    // During a scan the next scene comes before a second wait would be over.
+                    delay = 0.0;
                 }
                 local(pos)
             } else if let Some(disc) = motion.source.filter(|_| !p.dimmed) {
@@ -532,6 +535,32 @@ mod tests {
         }
         assert_eq!(compared, 40);
         assert!(a.boxes().iter().all(|b| b.to_brightness == 0.0));
+    }
+
+    #[test]
+    fn points_arrive_although_scenes_keep_coming() {
+        let t = tree();
+        let s = scene(&t, Tree::ROOT, 1000);
+        for rising in [false, true] {
+            let during_scan = Motion {
+                duration: 1.0,
+                spread: 1.0,
+                rising,
+                source: Some(Disc {
+                    upright: false,
+                    height: 0.5,
+                    inner: 0.2,
+                    outer: 0.4,
+                }),
+            };
+            let mut a = Animation::new();
+            for step in 0..5 {
+                a.retarget(s.clone(), f64::from(step), &during_scan);
+            }
+            for (i, p) in s.points.iter().enumerate() {
+                assert!(close(a.point_at(i, 5.0).0, p.pos, s.size * 0.01));
+            }
+        }
     }
 
     #[test]

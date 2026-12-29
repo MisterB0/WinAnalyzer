@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use eframe::egui_wgpu;
-use winanalyzer_core::{FileType, LabelText, NodeId, PointKey, SceneBox, View, animations_enabled};
+use winanalyzer_core::{
+    FileType, LabelText, NodeId, PointKey, Scene, SceneBox, View, animations_enabled,
+};
 
 use crate::anim::{Animation, Disc, Motion, is_other_world};
 use crate::camera::{Camera, Plane, Pose};
@@ -91,8 +93,10 @@ pub struct App {
     view: View,
     flat: bool,
     quality: Quality,
-    /// The last frame was part of a movement.
+    /// The last frame was part of a movement and asked for the next one.
     was_moving: bool,
+    /// The user is dragging or zooming.
+    interacting: bool,
     highlight: Option<FileType>,
     hover: Option<PointKey>,
     hover_text: Option<Hover>,
@@ -133,6 +137,7 @@ impl App {
             flat: FIRST.flat,
             quality: Quality::new(),
             was_moving: false,
+            interacting: false,
             highlight: None,
             hover: None,
             hover_text: None,
@@ -162,7 +167,12 @@ impl App {
         if update.hover.is_some() {
             self.hover_text = update.hover;
         }
-        let Some(scene) = update.scene else { return };
+        if let Some(scene) = update.scene {
+            self.show_scene(scene, was_scanning, now);
+        }
+    }
+
+    fn show_scene(&mut self, scene: Arc<Scene>, was_scanning: bool, now: f64) {
         let first = self.animation.scene().is_none();
         let same_folder = self
             .animation
@@ -177,9 +187,14 @@ impl App {
             .as_ref()
             .is_some_and(|old| (old.view, old.flat) != (scene.view, scene.flat));
         let (view, flat) = (scene.view, scene.flat);
-        if let Some(old) = old.filter(|old| is_other_world(old, &scene)) {
-            self.camera
-                .rebase((old.center, old.size), (scene.center, scene.size));
+        if let Some(old) = old {
+            let (from, to) = ((old.center, old.size), (scene.center, scene.size));
+            if is_other_world(&old, &scene) {
+                self.camera.rebase(from, to);
+            } else if same_folder {
+                // A scan moves the opened folder around as it finds out about the sizes.
+                self.camera.follow(from, to);
+            }
         }
         let rising = view == View::Tree;
         let still = Motion {
@@ -321,11 +336,13 @@ impl App {
                 self.camera.rotate(dx, dy);
             }
             self.moved = true;
+            self.interacting = true;
         }
         if let Some(pointer) = response.hover_pos() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
             let factor = (-f64::from(scroll) * 0.004).exp() / f64::from(pinch);
             if factor != 1.0 {
+                self.interacting = true;
                 let at = pointer - origin;
                 self.zoom(factor, [f64::from(at.x), f64::from(at.y)]);
             }
@@ -771,13 +788,16 @@ impl App {
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ui, |ui| self.canvas(ui, now));
 
-        let moving = turning || self.animation.is_moving(now);
-        // Only between two frames of a movement does the time say something about the speed.
-        if moving && self.was_moving && self.quality.frame(frame_time) {
+        // Only after a frame that asked for the next one does the time in between say something
+        // about the speed. Otherwise the app may just have been waiting for something to do.
+        if self.was_moving && self.quality.frame(frame_time) {
             self.worker.arrange(self.arrangement());
         }
-        self.was_moving = moving;
-        if turning || self.animation.is_moving(now) || self.camera.pose != self.camera.goal {
+        self.was_moving = turning
+            || std::mem::take(&mut self.interacting)
+            || self.animation.is_moving(now)
+            || self.camera.pose != self.camera.goal;
+        if self.was_moving {
             ui.ctx().request_repaint();
         }
     }
@@ -1264,9 +1284,7 @@ mod tests {
                 _folder: tempfile::tempdir().unwrap(),
             };
             h.until(|app| {
-                let grown = |s: &Arc<winanalyzer_core::Scene>| {
-                    s.view == View::Tree && s.points.len() > 2000
-                };
+                let grown = |s: &Arc<Scene>| s.view == View::Tree && s.points.len() > 2000;
                 app.animation.scene().is_some_and(grown)
             });
             h.frame(vec![]);
@@ -1276,6 +1294,194 @@ mod tests {
                 assert!(inside, "flat {flat}: {at:?}");
             }
         }
+    }
+
+    #[test]
+    fn wheel_opens_and_closes_branches() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        for flat in [false, true] {
+            h.arrange(View::Tree, flat);
+            let scene = h.app.animation.scene().unwrap().clone();
+            let info = h.app.info.clone().unwrap();
+            let small = info.rows.iter().find(|r| r.name == "small").unwrap().dir;
+            for _ in 0..60 {
+                let b = scene.boxes.iter().find(|b| Some(b.dir) == small).unwrap();
+                let at = h.app.camera.project(b.center).unwrap();
+                h.point_at(pos2(at.x as f32, at.y as f32));
+                h.wheel(1.0);
+                h.until(|app| app.pending.is_none());
+                if h.opened() != top {
+                    break;
+                }
+            }
+            assert_eq!(h.opened(), "small");
+            for _ in 0..60 {
+                h.wheel(-1.0);
+                h.until(|app| app.pending.is_none());
+                if h.opened() == top {
+                    break;
+                }
+            }
+            assert_eq!(h.opened(), top);
+        }
+    }
+
+    #[test]
+    fn changing_the_view_starts_from_the_current_picture() {
+        let mut h = Harness::new();
+        for name in ["small", "inner"] {
+            let rows = h.app.info.clone().unwrap().rows;
+            let dir = rows.iter().find(|r| r.name == name).unwrap().dir.unwrap();
+            h.app.open(dir, true);
+            h.until_opened(name);
+            h.frame(vec![]);
+        }
+        h.app.animate = true;
+        for view in [View::Cloud, View::Boxes, View::Tree] {
+            let film = |h: &Harness| {
+                let now = h.app.started.elapsed().as_secs_f64();
+                let scene = h.app.animation.scene().unwrap();
+                let i = scene.points.iter().position(|p| !p.dimmed).unwrap();
+                h.app
+                    .camera
+                    .project(h.app.animation.point_at(i, now).0)
+                    .unwrap()
+            };
+            let before = film(&h);
+            h.app.arrange(view, false);
+            h.until(|app| app.animation.scene().unwrap().view == view);
+            let after = film(&h);
+            let jump = (after.x - before.x).hypot(after.y - before.y);
+            assert!(jump < 80.0, "{view:?}: {before:?} -> {after:?}");
+            // Let everything arrive before the next change.
+            h.app.animate = false;
+            std::thread::sleep(Duration::from_millis(1600));
+            h.frame(vec![]);
+            h.app.animate = true;
+        }
+    }
+
+    #[test]
+    fn slow_dragging_lowers_the_number_of_points() {
+        let mut h = Harness::new();
+        let before = h.app.animation.scene().unwrap().clone();
+        h.point_at(pos2(300.0, 600.0));
+        h.frame(vec![egui::Event::PointerButton {
+            pos: h.pointer,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        for i in 0..45 {
+            std::thread::sleep(Duration::from_millis(40));
+            h.frame(vec![egui::Event::PointerMoved(pos2(
+                310.0 + 5.0 * i as f32,
+                600.0,
+            ))]);
+        }
+        assert!(h.app.quality.budget() < quality::FULL);
+        h.until(|app| !Arc::ptr_eq(app.animation.scene().unwrap(), &before));
+    }
+
+    /// Ten folders whose order of discovery is the opposite of their order by size.
+    fn ten_folders() -> winanalyzer_core::Tree {
+        use winanalyzer_core::{DirBatch, EntryKind, Tree};
+        let mut tree = Tree::new(std::path::Path::new("root"));
+        let mut batch = DirBatch::new();
+        for i in 0..10 {
+            batch.push(&[65 + i], EntryKind::Dir, 0, 0, 0);
+        }
+        tree.insert(Tree::ROOT, &batch);
+        for (i, dir) in tree
+            .children(Tree::ROOT)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+        {
+            let mut batch = DirBatch::new();
+            for f in 0..50 {
+                let bytes = (i as u64 + 1) * 1000;
+                batch.push(&[65 + f], EntryKind::File, bytes, bytes, 0);
+            }
+            tree.insert(dir, &batch);
+        }
+        tree
+    }
+
+    #[test]
+    fn opened_folder_stays_in_view_when_the_scan_ends() {
+        use winanalyzer_core::{Tree, ViewOptions, layout_boxes, layout_tree};
+        let tree = ten_folders();
+        for (layout, flat) in [
+            (
+                layout_boxes as fn(&Tree, NodeId, &ViewOptions) -> Scene,
+                false,
+            ),
+            (layout_tree, false),
+            (layout_tree, true),
+        ] {
+            for dir in tree.children(Tree::ROOT) {
+                for moved in [false, true] {
+                    let mut h = Harness::new();
+                    let scene = |finished| {
+                        let options = ViewOptions {
+                            budget: 1000,
+                            unread: 0,
+                            finished,
+                            flat,
+                            now: 0,
+                        };
+                        Arc::new(layout(&tree, dir, &options))
+                    };
+                    h.app.info.as_mut().unwrap().state = State::Scanning;
+                    h.app.show_scene(scene(false), true, 0.0);
+                    h.frame(vec![]);
+                    h.frame(vec![]);
+                    h.app.moved = moved;
+                    h.app.info.as_mut().unwrap().state = State::Done;
+                    h.app.show_scene(scene(true), true, 0.0);
+                    h.frame(vec![]);
+                    h.frame(vec![]);
+                    let scene = h.app.animation.scene().unwrap();
+                    let bright = || scene.points.iter().filter(|p| !p.dimmed);
+                    let seen = bright().filter(|p| {
+                        h.app.camera.project(p.pos).is_some_and(|at| {
+                            (0.0..988.0).contains(&at.x) && (60.0..800.0).contains(&at.y)
+                        })
+                    });
+                    let (seen, all) = (seen.count(), bright().count());
+                    // Branches change their shape a little, and the user's distance is kept.
+                    let least = if moved { 7 } else { 9 };
+                    assert!(seen * 10 >= all * least, "{seen} of {all}, moved {moved}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn growing_tree_leaves_a_moved_camera_alone() {
+        use winanalyzer_core::{Tree, ViewOptions, layout_tree};
+        let tree = ten_folders();
+        let mut h = Harness::new();
+        let options = ViewOptions {
+            budget: 1000,
+            unread: 0,
+            finished: false,
+            flat: false,
+            now: 0,
+        };
+        let scene = Arc::new(layout_tree(&tree, Tree::ROOT, &options));
+        h.app.info.as_mut().unwrap().state = State::Scanning;
+        h.app.show_scene(scene.clone(), true, 0.0);
+        h.frame(vec![]);
+        // Directly instead of by mouse: the worker does not know the folders of this scene.
+        h.app.camera.goal.span *= 0.5;
+        h.app.moved = true;
+        let goal = h.app.camera.goal;
+        h.app.show_scene(scene, true, 1.0);
+        h.frame(vec![]);
+        assert!((h.app.camera.goal.span / goal.span - 1.0).abs() < 1e-6);
     }
 
     #[test]
