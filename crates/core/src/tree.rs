@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
 use crate::file_type::FileType;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(u32);
 
 impl NodeId {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0 as usize
     }
 }

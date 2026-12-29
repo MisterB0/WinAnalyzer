@@ -2,7 +2,9 @@
 #![deny(unsafe_code)]
 
 mod batch;
+mod boxes;
 mod file_type;
+mod layout;
 mod queue;
 mod scan;
 mod tree;
@@ -10,6 +12,7 @@ mod tree;
 mod win;
 
 pub use batch::{DirBatch, EntryKind, EntryRef, ReadStatus};
+pub use boxes::{BoxOptions, BoxScene, PointKey, SceneBox, ScenePoint, layout_boxes};
 pub use file_type::FileType;
 pub use scan::{ScanError, ScanOptions, ScanResult, ScanStats, normalize_root, scan};
 pub use tree::{DirTotals, NodeId, Tree};
