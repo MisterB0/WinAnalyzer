@@ -139,8 +139,6 @@ impl App {
         };
         self.animation.retarget(scene, now, &motion);
         self.geometry = Geometry::new(&self.animation);
-        self.hover = None;
-        self.hover_text = None;
         if (self.follow && !same_folder) || first || (was_scanning && !scanning && !self.moved) {
             self.reframe = true;
             self.snap |= first;
@@ -148,16 +146,15 @@ impl App {
     }
 
     fn open(&mut self, dir: NodeId, follow: bool) {
-        self.follow = follow;
-        if self.animation.scene().is_some_and(|s| s.focus == dir) {
-            if follow {
-                self.moved = false;
-                self.frame_folder();
-            }
-            return;
-        }
-        self.pending = Some(dir);
+        let is_open = self.animation.scene().is_some_and(|s| s.focus == dir);
+        // Also sent for the current folder: another one may already be on its way.
         self.worker.open(dir);
+        self.pending = (!is_open).then_some(dir);
+        self.follow = follow;
+        if follow {
+            self.moved = false;
+            self.reframe |= is_open;
+        }
     }
 
     /// The opened folder and the one around it.
@@ -205,7 +202,12 @@ impl App {
     fn rescan(&mut self, ctx: &egui::Context) {
         self.worker = start_worker(ctx, &self.root);
         self.info = None;
+        // The renderer recognizes new scenes by their version, so it has to go on counting.
+        let version = self.animation.version;
         self.animation = Animation::new();
+        self.animation.version = version;
+        self.hover = None;
+        self.hover_text = None;
         self.pending = None;
         self.follow = true;
         self.moved = false;
@@ -253,25 +255,26 @@ impl App {
         let enough = self.camera.size[0].min(self.camera.size[1]);
         let radius = |b: &SceneBox| {
             let p = self.camera.project(b.center)?;
-            Some((p, b.half[0].max(b.half[2]) * p.scale))
+            Some(b.half[0].max(b.half[2]) * p.scale)
         };
         let next = if factor < 1.0 {
+            let spot = self.camera.spot(at);
+            let contains = |b: &SceneBox| {
+                [0, 2]
+                    .iter()
+                    .all(|&i| (spot[i] - b.center[i]).abs() <= b.half[i])
+            };
             self.animation.scene().and_then(|scene| {
                 scene
                     .boxes
                     .iter()
-                    .filter(|b| b.level == 1 && b.parent == Some(scene.focus))
-                    .filter_map(|b| {
-                        let (p, radius) = radius(b)?;
-                        let off = (p.x - at[0]).hypot(p.y - at[1]) / radius;
-                        (radius > enough * 0.42 && off < 1.0).then_some((b.dir, off))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(dir, _)| dir)
+                    .find(|b| b.level == 1 && contains(b))
+                    .filter(|b| radius(b).is_some_and(|r| r > enough * 0.42))
+                    .map(|b| b.dir)
             })
         } else {
             parent
-                .filter(|b| radius(b).is_some_and(|(_, r)| r < enough * 0.38))
+                .filter(|b| radius(b).is_some_and(|r| r < enough * 0.38))
                 .map(|b| b.dir)
         };
         self.camera.zoom_at(factor, at);
@@ -373,9 +376,7 @@ impl App {
         response: &egui::Response,
         now: f64,
     ) {
-        let pointer = response
-            .hover_pos()
-            .filter(|_| !response.dragged() && !self.animation.is_moving(now));
+        let pointer = response.hover_pos().filter(|_| !response.dragged());
         let point = pointer.and_then(|p| self.pick(p - rect.min, now));
         let key = point.and_then(|i| Some(self.animation.scene()?.points[i].key));
         if key != self.hover {
@@ -779,8 +780,13 @@ mod tests {
                 fs::write(dir.join("inner").join("film.mp4"), vec![0; bytes]).unwrap();
                 fs::write(dir.join("own.zip"), vec![0; bytes / 3]).unwrap();
             }
+            let path = folder.path().to_owned();
+            Harness::with_folder(folder, &path)
+        }
+
+        fn with_folder(folder: tempfile::TempDir, path: &std::path::Path) -> Harness {
             let ctx = egui::Context::default();
-            let mut app = App::with_context(&ctx, folder.path().to_owned());
+            let mut app = App::with_context(&ctx, path.to_owned());
             app.animate = false;
             let mut harness = Harness {
                 app,
@@ -980,6 +986,95 @@ mod tests {
         h.click(h.pointer);
         h.until(|app| app.pending.is_none() && app.info.as_ref().unwrap().crumbs.len() == 2);
         assert_ne!(h.opened(), top);
+    }
+
+    #[test]
+    fn opening_by_wheel_keeps_the_folder_in_place() {
+        let folder = tempfile::tempdir().unwrap();
+        for i in 0..12 {
+            for (name, bytes) in [("big", 1_500_000), ("small", 60_000)] {
+                let dir = folder.path().join(format!("{name}{i}"));
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("f.zip"), vec![0; bytes]).unwrap();
+            }
+        }
+        for flat in [false, true] {
+            let mut h = Harness::with_folder(tempfile::tempdir().unwrap(), folder.path());
+            h.app.set_flat(flat);
+            h.frame(vec![]);
+            let scene = h.app.animation.scene().unwrap().clone();
+            let small = scene.boxes.iter().filter(|b| b.level == 1);
+            let small = small.min_by_key(|b| b.bytes).unwrap().dir;
+            let center = |h: &Harness| {
+                let scene = h.app.animation.scene().unwrap();
+                let b = scene.boxes.iter().find(|b| b.dir == small).unwrap();
+                h.app
+                    .camera
+                    .project(b.center)
+                    .map(|p| pos2(p.x as f32, p.y as f32))
+            };
+            let mut before = center(&h).unwrap();
+            for _ in 0..80 {
+                h.point_at(center(&h).unwrap());
+                h.wheel(1.0);
+                h.until(|app| app.pending.is_none());
+                if h.app.animation.scene().unwrap().focus == small {
+                    break;
+                }
+                before = center(&h).unwrap();
+            }
+            assert_eq!(h.app.animation.scene().unwrap().focus, small);
+            let after = center(&h).unwrap();
+            assert!((after - before).length() < 40.0, "{before:?} -> {after:?}");
+        }
+    }
+
+    #[test]
+    fn rescan_shows_what_changed() {
+        let mut h = Harness::new();
+        let before = h.app.geometry.version();
+        let ctx = h.ctx.clone();
+        h.app.rescan(&ctx);
+        h.until(|app| !app.scanning() && app.animation.scene().is_some());
+        assert!(h.app.geometry.version() > before);
+        assert!(h.app.hover.is_none());
+    }
+
+    #[test]
+    fn points_can_be_hovered_while_they_move() {
+        let mut h = Harness::new();
+        let scene = h.app.animation.scene().unwrap().clone();
+        let now = h.app.started.elapsed().as_secs_f64();
+        let motion = Motion {
+            duration: 60.0,
+            spread: 0.0,
+            source: None,
+        };
+        h.app.animation.retarget(scene.clone(), now, &motion);
+        let found = scene.points.iter().any(|p| {
+            let at = h.app.camera.project(p.pos).unwrap();
+            h.point_at(pos2(at.x as f32, at.y as f32));
+            h.app.hover.is_some()
+        });
+        assert!(found);
+    }
+
+    #[test]
+    fn returning_cancels_a_pending_folder() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        let scene = h.app.animation.scene().unwrap().clone();
+        let other = scene.boxes.iter().find(|b| b.level == 1).unwrap().dir;
+        h.app.moved = true;
+        h.app.open(other, true);
+        h.app.open(scene.focus, true);
+        assert!(!h.app.moved);
+        for _ in 0..40 {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.app.animation.scene().unwrap().focus, scene.focus);
+        assert_eq!(h.opened(), top);
     }
 
     #[test]

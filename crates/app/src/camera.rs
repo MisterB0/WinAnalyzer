@@ -160,16 +160,35 @@ impl Camera {
         }
     }
 
-    /// Zooms while whatever is under the pointer stays there.
+    /// Zooms towards the spot of the scene under the pointer, which stays where it is.
     pub fn zoom_at(&mut self, factor: f64, at: [f64; 2]) {
-        let per_pixel = 2.0 * self.goal.span / self.size[1];
-        let [right, up, _] = self.goal.axes();
-        let dx = (at[0] - self.size[0] / 2.0) * per_pixel * (1.0 - factor);
-        let dy = (self.size[1] / 2.0 - at[1]) * per_pixel * (1.0 - factor);
-        for i in 0..3 {
-            self.goal.target[i] += right[i] * dx + up[i] * dy;
+        let spot = self.spot(at);
+        // Shrinking everything around a point does not change where that point appears.
+        for (target, spot) in self.goal.target.iter_mut().zip(spot) {
+            *target = spot + (*target - spot) * factor;
         }
         self.goal.span *= factor;
+    }
+
+    /// Where the pointer meets the middle plane of the scene, `y = 0`.
+    pub fn spot(&self, at: [f64; 2]) -> Vec3 {
+        let goal = &self.goal;
+        let [right, up, forward] = goal.axes();
+        let per_pixel = 2.0 * goal.span / self.size[1];
+        let dx = (at[0] - self.size[0] / 2.0) * per_pixel;
+        let dy = (self.size[1] / 2.0 - at[1]) * per_pixel;
+        let beside: Vec3 = std::array::from_fn(|i| goal.target[i] + right[i] * dx + up[i] * dy);
+        let distance = goal.distance();
+        let eye: Vec3 = std::array::from_fn(|i| goal.target[i] - forward[i] * distance);
+        let steps = eye[1] / (eye[1] - beside[1]);
+        let spot = std::array::from_fn(|i| eye[i] + (beside[i] - eye[i]) * steps);
+        let offset: Vec3 = std::array::from_fn(|i| spot[i] - goal.target[i]);
+        // Looking along the plane, the pointer meets it far away or never.
+        if steps > 0.0 && dot(offset, offset).sqrt() < goal.span * 10.0 {
+            spot
+        } else {
+            beside
+        }
     }
 
     /// Makes a box fill the canvas, leaving out margins at the top and bottom.
@@ -228,14 +247,39 @@ mod tests {
     fn zoom_keeps_point_under_cursor() {
         for pose in [Pose::SOLID, Pose::FLAT] {
             let mut c = camera(pose);
-            let [right, up, _] = c.pose.axes();
-            let p = std::array::from_fn(|i| c.pose.target[i] + right[i] * 2.0 + up[i]);
+            let p = [4.5, 0.0, -3.0];
             let before = c.project(p).unwrap();
             c.zoom_at(0.3, [before.x, before.y]);
             c.pose = c.goal;
             let after = c.project(p).unwrap();
             assert!((before.x - after.x).abs() < 1e-6 && (before.y - after.y).abs() < 1e-6);
             assert!(after.scale > before.scale * 3.0);
+        }
+    }
+
+    #[test]
+    fn zooming_far_in_reaches_the_spot() {
+        let mut c = camera(Pose::SOLID);
+        let p = [6.0, 0.0, 1.0];
+        for _ in 0..200 {
+            c.pose = c.goal;
+            let at = c.project(p).unwrap();
+            c.zoom_at(0.9, [at.x, at.y]);
+        }
+        assert!(c.goal.span < 1e-8);
+        assert!((0..3).all(|i| (c.goal.target[i] - p[i]).abs() < 1e-6));
+    }
+
+    #[test]
+    fn zoom_works_when_looking_along_the_plane() {
+        for pitch in [-0.3, 0.0, 1e-9] {
+            let mut c = camera(Pose {
+                pitch,
+                ..Pose::SOLID
+            });
+            c.goal.target[1] = 0.0;
+            c.zoom_at(0.5, [700.0, 20.0]);
+            assert!(c.goal.target.iter().all(|v| v.abs() < 60.0), "{:?}", c.goal);
         }
     }
 

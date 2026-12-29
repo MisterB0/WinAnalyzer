@@ -59,6 +59,11 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    #[cfg(test)]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     pub fn new(animation: &Animation) -> Arc<Geometry> {
         Arc::new(Geometry {
             version: animation.version,

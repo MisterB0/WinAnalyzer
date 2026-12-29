@@ -16,4 +16,4 @@ pub use boxes::{BoxOptions, BoxScene, PointKey, SceneBox, ScenePoint, layout_box
 pub use file_type::FileType;
 pub use scan::{ScanError, ScanOptions, ScanResult, ScanStats, normalize_root, scan};
 pub use tree::{DirTotals, NodeId, Tree};
-pub use win::{animations_enabled, volume_used};
+pub use win::{animations_enabled, show_error, volume_used};

@@ -19,7 +19,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
 
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
@@ -167,6 +167,21 @@ pub fn animations_enabled() -> bool {
         )
     };
     ok == 0 || enabled != 0
+}
+
+/// Shows an error message and waits until it is closed. For programs without a console.
+pub fn show_error(title: &str, message: &str) {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (title, message) = (wide(title), wide(message));
+    // SAFETY: both texts are zero-terminated and outlive the call. No owner window is needed.
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
 }
 
 fn last_error() -> u32 {

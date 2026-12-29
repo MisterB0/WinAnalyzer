@@ -136,6 +136,35 @@ fn cancel_returns_partial_result() {
 }
 
 #[test]
+fn requested_folder_is_read_first() {
+    let tmp = tempdir().unwrap();
+    for i in 0..60 {
+        let dir = tmp.path().join(format!("d{i:02}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("f"), "x").unwrap();
+    }
+    // Whichever end of the list is read first, one of these two is far from it.
+    for wanted in ["d00", "d59"] {
+        let options = ScanOptions {
+            threads: NonZeroUsize::MIN,
+        };
+        let never = AtomicBool::new(false);
+        let tree = scan(tmp.path(), &options, &never, &mut |tree, _| {
+            Some(find(tree, Tree::ROOT, wanted))
+        })
+        .unwrap()
+        .tree;
+        // Entries are numbered in the order they are read.
+        let file_in = |dir| tree.children(dir).next().unwrap();
+        let file = file_in(find(&tree, Tree::ROOT, wanted));
+        let earlier = tree.children(Tree::ROOT).filter(|&d| file_in(d) < file);
+        let earlier = earlier.count();
+        // The reader may already be a few folders ahead when the request arrives.
+        assert!(earlier < 15, "{wanted} came after {earlier} others");
+    }
+}
+
+#[test]
 fn cancelled_before_start() {
     let tmp = tempdir().unwrap();
     let result = scan(

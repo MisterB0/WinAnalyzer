@@ -123,12 +123,18 @@ pub fn layout_boxes(tree: &Tree, focus: NodeId, options: &BoxOptions) -> BoxScen
             .find(|(d, _)| *d == next)
             .map(|(_, rect)| *rect)
             .filter(|r| r.min_side() > 0.0)
-            // Empty folders have no area. Give them a small one so they can be opened.
-            .unwrap_or(Rect {
-                x: area.x + area.w * 0.45,
-                z: area.z + area.d * 0.45,
-                w: area.w * 0.1,
-                d: area.d * 0.1,
+            // Folders too small for the plan belong to the area of the files. Empty ones get a
+            // little space there too, so that they can be opened.
+            .unwrap_or_else(|| {
+                let share = tree.allocated(next) as f64 / plan.file_bytes.max(1) as f64;
+                let side = share.sqrt().clamp(0.01, 0.9);
+                let (w, d) = (plan.files.w * side, plan.files.d * side);
+                Rect {
+                    x: plan.files.x + (plan.files.w - w) / 2.0,
+                    z: plan.files.z + (plan.files.d - d) / 2.0,
+                    w,
+                    d,
+                }
             });
     }
 
@@ -243,6 +249,8 @@ struct FloorPlan {
     dirs: Vec<(NodeId, Rect)>,
     /// Shared by the folder's own files and everything without an area.
     files: Rect,
+    /// Bytes represented by `files`.
+    file_bytes: u64,
     unread: Option<Rect>,
 }
 
@@ -288,6 +296,7 @@ impl FloorPlan {
                 .into_iter()
                 .zip(rects.into_iter().map(|r| r.inset(GAP)))
                 .collect(),
+            file_bytes: total - in_dirs,
             files: if own_rect.min_side() > 0.0 {
                 own_rect.inset(GAP)
             } else {
@@ -366,22 +375,12 @@ impl Space {
         }
     }
 
-    /// Bottom and top of a level. Each level leaves the same share free above and below.
-    fn heights(&self, level: i32) -> (f64, f64) {
-        let height = HEIGHT * LEVEL_HEIGHT.powi(level);
-        let bottom = (HEIGHT - height) / 2.0;
-        (bottom * self.size, (bottom + height) * self.size)
-    }
-
+    /// All levels share the same middle, so nothing moves up or down when a folder opens.
     fn block(&self, rect: Rect, level: i32) -> ([f64; 3], [f64; 3]) {
-        let (bottom, top) = self.heights(level);
+        let height = HEIGHT * LEVEL_HEIGHT.powi(level) * self.size;
         (
-            [
-                rect.x + rect.w / 2.0,
-                (bottom + top) / 2.0,
-                rect.z + rect.d / 2.0,
-            ],
-            [rect.w / 2.0, (top - bottom) / 2.0, rect.d / 2.0],
+            [rect.x + rect.w / 2.0, 0.0, rect.z + rect.d / 2.0],
+            [rect.w / 2.0, height / 2.0, rect.d / 2.0],
         )
     }
 
@@ -627,6 +626,46 @@ mod tests {
             (outside[0].key, outside[0].bytes),
             (PointKey::Rest(a), t.allocated(a))
         );
+    }
+
+    #[test]
+    fn centers_do_not_move_when_a_folder_opens() {
+        let t = sample();
+        let b = child(&t, Tree::ROOT, "b");
+        let center = |focus| {
+            let s = layout_boxes(&t, focus, &DONE);
+            s.boxes.iter().find(|x| x.dir == b).unwrap().center
+        };
+        assert_eq!(center(Tree::ROOT), center(b));
+    }
+
+    #[test]
+    fn small_folder_beyond_the_limit_does_not_cover_others() {
+        let mut t = Tree::new(Path::new(r"\\?\C:\"));
+        let names: Vec<String> = (0..500).map(|i| format!("d{i:03}")).collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), EntryKind::Dir, 0))
+            .collect();
+        insert(&mut t, Tree::ROOT, &entries);
+        for (i, name) in names.iter().enumerate() {
+            let dir = child(&t, Tree::ROOT, name);
+            insert(&mut t, dir, &[("f", EntryKind::File, 10_000 - i as u64)]);
+        }
+        let last = child(&t, Tree::ROOT, "d450");
+        let s = layout_boxes(&t, last, &DONE);
+        let own = s.boxes.iter().find(|b| b.dir == last).unwrap();
+        assert!(own.half[0] > 0.0);
+        for other in s
+            .boxes
+            .iter()
+            .filter(|b| b.parent == Some(Tree::ROOT) && b.dir != last)
+        {
+            let apart = |i: usize| {
+                (own.center[i] - other.center[i]).abs() >= own.half[i] + other.half[i] - 1e-9
+            };
+            assert!(apart(0) || apart(2), "{own:?} covers {other:?}");
+        }
     }
 
     #[test]

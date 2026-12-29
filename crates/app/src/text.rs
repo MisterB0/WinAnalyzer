@@ -10,6 +10,14 @@ pub const STOP: &str = "Scan abbrechen";
 pub const RESCAN: &str = "Scan wiederholen";
 pub const HINT: &str = "Gleich hohe Boxen: Je mehr Fläche, desto mehr Platz belegt der Ordner.";
 
+pub fn no_graphics(reason: &str) -> String {
+    format!(
+        "Das Fenster konnte nicht geöffnet werden. WinAnalyzer braucht eine Grafikkarte mit \
+         aktuellem Treiber.\n\nOhne Grafik funktioniert das Kommandozeilenprogramm \
+         winanalyzer.exe.\n\nGrund: {reason}"
+    )
+}
+
 /// Formats bytes the way the Windows Explorer does: binary units, called KB, MB, GB.
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
