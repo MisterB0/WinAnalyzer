@@ -1,16 +1,10 @@
 # WinAnalyzer
 
-See what takes up space on a Windows drive.
+See what takes up space on a Windows drive, as thousands of points you can fly through.
 
-WinAnalyzer is in early development. It consists of a desktop app that shows your files as points in three different views, and a fast command line scanner.
+![Files fly into boxes during the scan, then form a cloud and a tree](docs/images/demo.gif)
 
-## Desktop app
-
-```
-winanalyzer-app C:
-```
-
-Files fly to their place while the scan is running. Colors stand for file types. Switch between the views at any time, in 3D or 2D: the same points fly on to their new place.
+WinAnalyzer shows every large file as a point and combines the small ones. The points find their place while the scan is still running, and you can switch between three views at any time.
 
 | View | What it shows |
 |---|---|
@@ -18,7 +12,17 @@ Files fly to their place while the scan is running. Colors stand for file types.
 | Cloud | A cluster for each file type, new files in front and old ones behind |
 | Tree | Trunk and branches made of nothing but files. Thicker branches mean more disk space |
 
-Without an argument, the app scans the system drive. The app is in German for now.
+All views work in 3D and 2D. The app speaks English and German and follows the display language of Windows.
+
+## Download
+
+Get the zip file from the [releases page](../../releases), unpack it and start `winanalyzer-app.exe`. Nothing needs to be installed. You need Windows 10 or 11 (64-bit) and a graphics card with a current driver.
+
+The program is not signed yet, so Windows may warn that it protected your PC. If you trust the download, choose **More info** and **Run anyway**. The release page lists a SHA-256 checksum to compare with.
+
+## Using the app
+
+Choose a drive or a folder to start. You can also pass one on the command line: `winanalyzer-app.exe D:\Photos`.
 
 | Input | Effect |
 |---|---|
@@ -26,10 +30,12 @@ Without an argument, the app scans the system drive. The app is in German for no
 | Drag | Turn in 3D, move in 2D |
 | Drag with the right button | Move |
 | Click on a point, a folder name or a list entry | Open that folder |
+| Right-click | Show in Explorer, copy path |
 | Click on a file type | Highlight files of that type |
-| Esc | Go up one folder |
+| Ctrl+F | Search by name |
+| Esc | End the search, or go up one folder |
 
-On large drives, small files are combined into one point per folder. Opening a folder splits it up again. If your computer cannot keep up, WinAnalyzer reduces the number of points.
+`--lang en` or `--lang de` overrides the language. If your computer cannot keep up, WinAnalyzer reduces the number of points.
 
 ## Command line
 
@@ -57,6 +63,10 @@ The numbers above are made up to show the format.
 | `--logical` | Show file sizes instead of the space occupied on disk |
 | `--threads N` | Number of reader threads (default: one per core, at most 16) |
 
+## Speed
+
+Scanning `C:\` with 2.28 million files in 428,000 folders took 9.1 seconds without administrator rights (Core i5-12400F, NVMe SSD, Windows 11, folder data already cached by Windows, median of three runs of the command line program). The first scan after a restart takes longer.
+
 ## How it counts
 
 - Sizes are the space a file occupies on disk. Cloud files that are only available online therefore count as almost nothing, and scanning does not download them.
@@ -74,12 +84,15 @@ cargo build --release
 
 The programs are then at `target\release\winanalyzer-app.exe` and `target\release\winanalyzer.exe`.
 
+`pwsh scripts/package.ps1` builds the zip file for a release.
+
 ## Project layout
 
 - `crates/core`: scanner and size tree, independent of any user interface
-- `crates/app`: the desktop app
+- `crates/app`: the desktop app, drawn with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs)
 - `crates/cli`: the command line program
-- `prototype`: throwaway browser prototype of the planned views, with made-up data
+- `prototype`: throwaway browser prototype of the views, with made-up data
+- `docs`: design, plans and measurements, in German
 
 ## License
 
