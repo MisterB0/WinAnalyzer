@@ -774,6 +774,30 @@ mod tests {
         assert_eq!(files(&s).len(), 8);
     }
 
+    /// Run with `cargo test --release -p winanalyzer-mobile -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn speed() {
+        let s = Arc::<Session>::default();
+        let groups = ["Videos", "Photos", "Live", "Screenshots"];
+        let items: Vec<Value> = (0..100_000).map(|i| item(i, groups[i % 4])).collect();
+        let request = json!({
+            "op": "library", "title": "Photos", "items": items, "show": true, "done": true,
+        });
+        let start = Instant::now();
+        call(&s, request);
+        println!("100,000 photos arranged after {:?}", start.elapsed());
+        let mut memory = Memory::new();
+        memory.frame(&s, Input::default());
+        let start = Instant::now();
+        let points = (0..200).map(|_| memory.frame(&s, Input::default()).points);
+        let points = points.max();
+        println!("{points:?} points in {:?} per frame", start.elapsed() / 200);
+        let start = Instant::now();
+        files(&s);
+        println!("listed after {:?}", start.elapsed());
+    }
+
     #[test]
     fn nonsense_is_answered_with_an_error() {
         let s = Arc::<Session>::default();

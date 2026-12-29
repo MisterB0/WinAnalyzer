@@ -131,6 +131,8 @@ class _HomeState extends State<Home> {
                   child: Picture(library: _library, onOpen: _open),
                 ),
                 _views(),
+                if (isWide)
+                  SizedBox(height: MediaQuery.paddingOf(context).bottom),
               ],
             );
             return Flex(

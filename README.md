@@ -54,6 +54,12 @@ Protected and never deleted: drives, the Windows folder, user profiles, the fold
 
 Language (German, English or like Windows), the view at the start, animations, number of points, the question before recycling, and the AI assistant. They are stored in `%APPDATA%\WinAnalyzer`. `--lang en` or `--lang de` sets the language for one start.
 
+## On the phone
+
+[`mobile`](mobile) contains an app for iPhone (iOS 27) and Android (11 or newer) that shares the views with the desktop app. It shows photos, videos and files as points, and deletes the ones you mark. There is no ready-made download yet, so you have to build it. The [instructions](mobile/README.md) are in German.
+
+An iPhone only lets an app see the photo library and folders that you pick. The storage of other apps stays hidden.
+
 ## Command line
 
 ```
@@ -108,6 +114,7 @@ The programs are then at `target\release\winanalyzer-app.exe` and `target\releas
 - `crates/core`: scanner and size tree, independent of any user interface
 - `crates/app`: the desktop app, drawn with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs)
 - `crates/cli`: the command line program
+- `crates/mobile` and `mobile`: the phone app, drawn with [Flutter](https://flutter.dev)
 - `prototype`: throwaway browser prototype of the views, with made-up data
 - `docs`: design, plans and measurements, in German
 
