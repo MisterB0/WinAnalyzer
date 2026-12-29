@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
+rfd = { version = "0.18", default-features = false }
 winanalyzer-core = { path = "../core" }
 
 [dev-dependencies]

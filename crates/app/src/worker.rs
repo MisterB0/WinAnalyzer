@@ -3,19 +3,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winanalyzer_core::{
     EntryKind, FileType, NodeId, PointKey, ScanOptions, ScanStats, Scene, Tree, View, ViewOptions,
-    layout_boxes, layout_cloud, layout_tree, normalize_root, scan, volume_used,
+    layout_boxes, layout_cloud, layout_tree, normalize_root, scan, search, volume_used,
 };
 
 use crate::text;
 
 const SCENE_INTERVAL: Duration = Duration::from_secs(1);
 const INFO_INTERVAL: Duration = Duration::from_millis(200);
+const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_ROWS: usize = 9;
+const MAX_HITS: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -28,7 +30,9 @@ pub enum State {
 /// One line in the side panel.
 #[derive(Clone, Debug)]
 pub struct Row {
-    /// Set for folders, which can be opened.
+    /// The file or folder, unless the line stands for several.
+    pub node: Option<NodeId>,
+    /// The folder to open on a click.
     pub dir: Option<NodeId>,
     pub name: String,
     pub bytes: u64,
@@ -49,6 +53,21 @@ pub struct Info {
     pub notes: Vec<String>,
 }
 
+/// Answer to [`Worker::search`].
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub total: u64,
+    /// The largest matches.
+    pub rows: Vec<Row>,
+}
+
+/// What to do with a path once it is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Show,
+    Copy,
+}
+
 #[derive(Clone, Debug)]
 pub struct Hover {
     pub key: PointKey,
@@ -62,6 +81,8 @@ pub struct Update {
     pub scene: Option<Arc<Scene>>,
     pub info: Option<Info>,
     pub hover: Option<Hover>,
+    pub found: Option<Found>,
+    pub paths: Vec<(Purpose, PathBuf)>,
 }
 
 /// How the opened folder is shown.
@@ -78,6 +99,9 @@ struct Request {
     arrangement: Arrangement,
     /// Taken by the thread when it answers.
     hover: Option<PointKey>,
+    paths: Vec<(Purpose, NodeId)>,
+    /// Kept up to date during a scan. Empty if nothing is searched for.
+    search: String,
     quit: bool,
 }
 
@@ -89,10 +113,9 @@ struct Shared {
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
-/// Scans a folder and answers questions about it. Dropping it stops the thread.
+/// Scans a folder and answers questions about it. Dropping it stops the thread soon after.
 pub struct Worker {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -107,6 +130,8 @@ impl Worker {
                 focus: Tree::ROOT,
                 arrangement,
                 hover: None,
+                paths: Vec::new(),
+                search: String::new(),
                 quit: false,
             }),
             changed: Condvar::new(),
@@ -114,14 +139,11 @@ impl Worker {
             update: Mutex::default(),
             wake: Box::new(wake),
         });
-        let thread = {
+        {
             let shared = Arc::clone(&shared);
-            thread::spawn(move || run(&root, &shared))
-        };
-        Worker {
-            shared,
-            thread: Some(thread),
+            thread::spawn(move || run(&root, &shared));
         }
+        Worker { shared }
     }
 
     pub fn open(&self, dir: NodeId) {
@@ -140,6 +162,17 @@ impl Worker {
         self.shared.changed.notify_one();
     }
 
+    /// Asks for the location of a file or folder.
+    pub fn path(&self, purpose: Purpose, node: NodeId) {
+        lock(&self.shared.request).paths.push((purpose, node));
+        self.shared.changed.notify_one();
+    }
+
+    pub fn search(&self, text: &str) {
+        text.clone_into(&mut lock(&self.shared.request).search);
+        self.shared.changed.notify_one();
+    }
+
     /// Ends the scan but keeps what was found.
     pub fn stop(&self) {
         self.shared.cancel.store(true, Ordering::Relaxed);
@@ -155,10 +188,7 @@ impl Drop for Worker {
         lock(&self.shared.request).quit = true;
         self.stop();
         self.shared.changed.notify_one();
-        if let Some(thread) = self.thread.take() {
-            // A panic was already reported by the thread itself.
-            let _ = thread.join();
-        }
+        // Not waiting for the thread keeps the window responsive if a drive does not answer.
     }
 }
 
@@ -211,6 +241,8 @@ fn run(root: &Path, shared: &Shared) {
         // Holding the lock from the check to the wait means that no request can be missed.
         let answered = request.focus == publisher.focus
             && Some(request.arrangement) == publisher.arrangement
+            && request.search == publisher.search
+            && request.paths.is_empty()
             && request.hover.is_none();
         if !request.quit && answered {
             drop(
@@ -230,6 +262,8 @@ struct Publisher<'a> {
     volume_used: Option<u64>,
     focus: NodeId,
     arrangement: Option<Arrangement>,
+    search: String,
+    last_search: Option<Instant>,
     last_scene: Option<Instant>,
     last_info: Option<Instant>,
 }
@@ -245,21 +279,30 @@ impl<'a> Publisher<'a> {
             volume_used,
             focus: Tree::ROOT,
             arrangement: None,
+            search: String::new(),
+            last_search: None,
             last_scene: None,
             last_info: None,
         }
     }
 
     fn scan_ended(&mut self) {
+        self.last_search = None;
         self.last_scene = None;
         self.last_info = None;
     }
 
     /// Returns the folder the window wants to see.
     fn publish(&mut self, tree: &Tree, stats: &ScanStats, state: State) -> NodeId {
-        let (focus, arrangement, hover) = {
+        let (focus, arrangement, hover, paths, search) = {
             let mut request = lock(&self.shared.request);
-            (request.focus, request.arrangement, request.hover.take())
+            (
+                request.focus,
+                request.arrangement,
+                request.hover.take(),
+                std::mem::take(&mut request.paths),
+                request.search.clone(),
+            )
         };
         let scanning = state == State::Scanning;
         let moved = focus != self.focus;
@@ -274,6 +317,20 @@ impl<'a> Publisher<'a> {
             self.last_info = Some(Instant::now());
         }
         update.hover = hover.map(|key| describe(tree, key));
+        update.paths = paths
+            .into_iter()
+            .map(|(purpose, node)| (purpose, tree.path(node)))
+            .collect();
+        let searching = !search.is_empty()
+            && (search != self.search
+                || self
+                    .last_search
+                    .is_none_or(|t| scanning && t.elapsed() >= SEARCH_INTERVAL));
+        if searching {
+            update.found = Some(find(tree, &search));
+            self.last_search = Some(Instant::now());
+        }
+        self.search = search;
         if rearranged || due(self.last_scene, SCENE_INTERVAL) {
             let unread = self
                 .volume_used
@@ -298,12 +355,19 @@ impl<'a> Publisher<'a> {
         self.focus = focus;
         self.arrangement = Some(arrangement);
 
-        if update.scene.is_some() || update.info.is_some() || update.hover.is_some() {
+        let has_news = update.scene.is_some()
+            || update.info.is_some()
+            || update.hover.is_some()
+            || update.found.is_some()
+            || !update.paths.is_empty();
+        if has_news {
             {
                 let mut pending = lock(&self.shared.update);
                 pending.scene = update.scene.or(pending.scene.take());
                 pending.info = update.info.or(pending.info.take());
                 pending.hover = update.hover.or(pending.hover.take());
+                pending.found = update.found.or(pending.found.take());
+                pending.paths.append(&mut update.paths);
             }
             (self.shared.wake)();
         }
@@ -327,16 +391,12 @@ impl<'a> Publisher<'a> {
         let lists_folders = !dirs.is_empty();
         let mut rows: Vec<Row> = largest(tree, if lists_folders { dirs } else { files.clone() })
             .into_iter()
-            .map(|id| {
-                let totals = tree.totals(id);
-                let mut by_type = [0; FileType::COUNT];
-                by_type[tree.file_type(id) as usize] = tree.allocated(id);
-                Row {
-                    dir: totals.map(|_| id),
-                    name: tree.name(id).to_string_lossy().into_owned(),
-                    bytes: tree.allocated(id),
-                    by_type: totals.map_or(by_type, |t| t.allocated_by_type),
-                }
+            .map(|id| Row {
+                node: Some(id),
+                dir: (tree.kind(id) == EntryKind::Dir).then_some(id),
+                name: tree.name(id).to_string_lossy().into_owned(),
+                bytes: tree.allocated(id),
+                by_type: by_type(tree, id),
             })
             .collect();
         if lists_folders && !files.is_empty() {
@@ -345,6 +405,7 @@ impl<'a> Publisher<'a> {
                 by_type[tree.file_type(file) as usize] += tree.allocated(file);
             }
             rows.push(Row {
+                node: None,
                 dir: None,
                 name: text::own_files(files.len() as u64),
                 bytes: by_type.iter().sum(),
@@ -388,13 +449,42 @@ fn largest(tree: &Tree, mut ids: Vec<NodeId>) -> Vec<NodeId> {
     ids
 }
 
+fn find(tree: &Tree, text: &str) -> Found {
+    let result = search(tree, text, MAX_HITS);
+    let rows = result.hits.into_iter().map(|id| {
+        let is_dir = tree.kind(id) == EntryKind::Dir;
+        Row {
+            node: Some(id),
+            dir: if is_dir { Some(id) } else { tree.parent(id) },
+            name: tree.name(id).to_string_lossy().into_owned(),
+            bytes: tree.allocated(id),
+            by_type: by_type(tree, id),
+        }
+    });
+    Found {
+        total: result.total,
+        rows: rows.collect(),
+    }
+}
+
+fn by_type(tree: &Tree, id: NodeId) -> [u64; FileType::COUNT] {
+    tree.totals(id).map_or_else(
+        || {
+            let mut by_type = [0; FileType::COUNT];
+            by_type[tree.file_type(id) as usize] = tree.allocated(id);
+            by_type
+        },
+        |t| t.allocated_by_type,
+    )
+}
+
 fn describe(tree: &Tree, key: PointKey) -> Hover {
     let (title, dir) = match key {
         PointKey::File(file) => {
             let mut size = text::size(tree.allocated(file));
             let logical = text::size(tree.logical(file));
             if logical != size {
-                size = format!("{size} belegt, {logical} Dateigröße");
+                size = text::size_and_length(&size, &logical);
             }
             let name = tree.name(file).to_string_lossy().into_owned();
             let dir = tree.parent(file).unwrap_or(Tree::ROOT);
@@ -442,6 +532,7 @@ mod tests {
             all.scene = new.scene.or(all.scene);
             all.info = new.info.or(all.info);
             all.hover = new.hover.or(all.hover);
+            all.found = new.found.or(all.found);
             if done(&all) {
                 return all;
             }
@@ -539,6 +630,31 @@ mod tests {
             let few = |u: &Update| u.scene.as_ref().is_some_and(|s| s.points.len() <= 50);
             wait(&worker, few);
         }
+    }
+
+    #[test]
+    fn finds_files_and_their_paths() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub").join("Film.mp4"), vec![0; 50_000]).unwrap();
+        let worker = start(tmp.path());
+        worker.search("film");
+        // Asked during the scan or not, the final answer has to be complete.
+        let update = wait(&worker, |u| {
+            state(u) == Some(&State::Done) && u.found.as_ref().is_some_and(|f| f.total == 1)
+        });
+        let row = update.found.unwrap().rows.remove(0);
+        assert_eq!(row.name, "Film.mp4");
+        assert_ne!(row.dir, row.node);
+        worker.path(Purpose::Copy, row.node.unwrap());
+        worker.path(Purpose::Show, row.dir.unwrap());
+        let mut paths = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while paths.len() < 2 && Instant::now() < deadline {
+            paths.append(&mut worker.take().paths);
+        }
+        assert_eq!((paths[0].0, paths[1].0), (Purpose::Copy, Purpose::Show));
+        assert!(paths[0].1.ends_with(r"sub\Film.mp4") && paths[1].1.ends_with("sub"));
     }
 
     #[test]

@@ -1,0 +1,1735 @@
+//! One drive or folder: scene, labels, side panel and everything the mouse does.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use eframe::egui_wgpu;
+use winanalyzer_core::{
+    FileType, LabelText, NodeId, PointKey, Scene, SceneBox, Tree, View, animations_enabled,
+};
+
+use crate::anim::{Animation, Disc, Motion, is_other_world};
+use crate::camera::{Camera, Plane, Pose};
+use crate::quality::{self, Quality};
+use crate::render::{Frame, Geometry, ScenePaint, color};
+use crate::shell;
+use crate::style::{ACTIVE, HOVERED, LINE, outlined};
+use crate::text;
+use crate::worker::{Arrangement, Found, Hover, Info, Purpose, Row, State, Worker};
+
+const LABEL: Color32 = Color32::from_black_alpha(200);
+
+/// Space at the edges of the canvas that text and buttons need.
+const TOP: f64 = 130.0;
+const BOTTOM: f64 = 70.0;
+const MARGIN: f32 = 22.0;
+
+/// Where new points wait while scanning.
+fn disc(view: View, flat: bool) -> Disc {
+    let above = Disc {
+        upright: false,
+        height: 0.5,
+        inner: 0.18,
+        outer: 0.42,
+    };
+    match (view, flat) {
+        // Around the scene instead of above it, where it would hide it from the top.
+        (View::Boxes, true) => Disc {
+            height: 0.0,
+            inner: 0.8,
+            outer: 0.92,
+            ..above
+        },
+        (View::Cloud, true) => Disc {
+            upright: true,
+            inner: 0.75,
+            outer: 0.85,
+            ..above
+        },
+        (_, false) if view != View::Tree => above,
+        // The tree grows out of the ground.
+        _ => Disc {
+            height: -0.52,
+            inner: 0.12,
+            outer: 0.45,
+            ..above
+        },
+    }
+}
+
+/// From where a view is looked at.
+fn pose(view: View, flat: bool) -> Pose {
+    let front = |yaw, pitch| Pose {
+        yaw,
+        pitch,
+        ..if flat { Pose::FLAT } else { Pose::SOLID }
+    };
+    match (view, flat) {
+        (View::Boxes, false) => Pose::SOLID,
+        (View::Boxes, true) => Pose::FLAT,
+        (_, true) => front(0.0, 0.0),
+        (View::Cloud, false) => front(0.55, 0.28),
+        (View::Tree, false) => front(0.5, 0.16),
+    }
+}
+
+/// What is shown first.
+const FIRST: Arrangement = Arrangement {
+    view: View::Boxes,
+    flat: false,
+    budget: quality::FULL,
+};
+
+pub struct Analysis {
+    root: PathBuf,
+    worker: Worker,
+    info: Option<Info>,
+    animation: Animation,
+    geometry: Arc<Geometry>,
+    camera: Camera,
+    view: View,
+    flat: bool,
+    quality: Quality,
+    /// The last frame was part of a movement and asked for the next one.
+    was_moving: bool,
+    /// The user is dragging or zooming.
+    interacting: bool,
+    highlight: Option<FileType>,
+    hover: Option<PointKey>,
+    hover_text: Option<Hover>,
+    search: String,
+    found: Option<Found>,
+    /// The file last clicked in a list. Marked in the scene.
+    selected: Option<NodeId>,
+    /// What the context menu of the scene is about.
+    menu_node: NodeId,
+    /// The user wants to choose another drive.
+    leaving: bool,
+    /// Requested folder whose scene has not arrived yet.
+    pending: Option<NodeId>,
+    /// Whether the camera should go to the opened folder once its scene arrives.
+    follow: bool,
+    /// The user moved the camera, so it no longer follows the scan.
+    moved: bool,
+    /// Point the camera at the opened folder as soon as the canvas size is known.
+    reframe: bool,
+    /// Skip the camera movement of the next reframing.
+    snap: bool,
+    animate: bool,
+    started: Instant,
+    last_frame: f64,
+}
+
+impl Analysis {
+    pub fn new(ctx: &egui::Context, root: PathBuf) -> Analysis {
+        let animation = Animation::new();
+        Analysis {
+            worker: start_worker(ctx, &root, FIRST),
+            root,
+            info: None,
+            geometry: Geometry::new(&animation),
+            animation,
+            camera: Camera::new(Pose::SOLID),
+            view: FIRST.view,
+            flat: FIRST.flat,
+            quality: Quality::new(),
+            was_moving: false,
+            interacting: false,
+            highlight: None,
+            hover: None,
+            hover_text: None,
+            search: String::new(),
+            found: None,
+            selected: None,
+            menu_node: Tree::ROOT,
+            leaving: false,
+            pending: None,
+            follow: true,
+            moved: false,
+            reframe: false,
+            snap: false,
+            animate: animations_enabled(),
+            started: Instant::now(),
+            last_frame: 0.0,
+        }
+    }
+
+    fn scanning(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_none_or(|i| i.state == State::Scanning)
+    }
+
+    fn receive(&mut self, ctx: &egui::Context, now: f64) {
+        let update = self.worker.take();
+        let was_scanning = self.scanning();
+        if let Some(info) = update.info {
+            self.info = Some(info);
+        }
+        if update.hover.is_some() {
+            self.hover_text = update.hover;
+        }
+        if update.found.is_some() && !self.search.is_empty() {
+            self.found = update.found;
+        }
+        for (purpose, path) in update.paths {
+            match purpose {
+                Purpose::Copy => ctx.copy_text(shell::plain(&path).to_string_lossy().into_owned()),
+                // Nothing helpful could be said if Explorer itself does not start.
+                Purpose::Show => drop(shell::show_in_explorer(&path)),
+            }
+        }
+        if let Some(scene) = update.scene {
+            self.show_scene(scene, was_scanning, now);
+        }
+    }
+
+    fn show_scene(&mut self, scene: Arc<Scene>, was_scanning: bool, now: f64) {
+        let first = self.animation.scene().is_none();
+        let same_folder = self
+            .animation
+            .scene()
+            .is_some_and(|s| s.focus == scene.focus);
+        if self.pending == Some(scene.focus) {
+            self.pending = None;
+        }
+        let scanning = self.scanning();
+        let old = self.animation.scene().cloned();
+        let turned = old
+            .as_ref()
+            .is_some_and(|old| (old.view, old.flat) != (scene.view, scene.flat));
+        let (view, flat) = (scene.view, scene.flat);
+        if let Some(old) = old {
+            let (from, to) = ((old.center, old.size), (scene.center, scene.size));
+            if is_other_world(&old, &scene) {
+                self.camera.rebase(from, to);
+            } else if same_folder {
+                // A scan moves the opened folder around as it finds out about the sizes.
+                self.camera.follow(from, to);
+            }
+        }
+        let rising = view == View::Tree;
+        let still = Motion {
+            duration: 0.0,
+            spread: 0.0,
+            rising,
+            source: None,
+        };
+        let motion = match (self.animate, scanning && (first || same_folder)) {
+            (false, _) => still,
+            _ if turned => Motion {
+                duration: 1.1,
+                spread: if rising { 0.8 } else { 0.4 },
+                ..still
+            },
+            (true, true) => Motion {
+                duration: 1.0,
+                spread: 1.0,
+                source: Some(disc(view, flat)),
+                ..still
+            },
+            (true, false) => Motion {
+                duration: 0.8,
+                spread: 0.3,
+                rising: false,
+                ..still
+            },
+        };
+        self.animation.retarget(scene, now, &motion);
+        self.geometry = Geometry::new(&self.animation);
+        if turned || first {
+            self.camera.turn_to(pose(view, flat));
+            self.moved = false;
+        }
+        // The tree starts as a bare trunk and gets larger with every folder found.
+        let growing = scanning && same_folder && view == View::Tree && !self.moved;
+        if growing
+            || turned
+            || (self.follow && !same_folder)
+            || first
+            || (was_scanning && !scanning && !self.moved)
+        {
+            self.reframe = true;
+            self.snap |= first;
+        }
+    }
+
+    fn open(&mut self, dir: NodeId, follow: bool) {
+        let is_open = self.animation.scene().is_some_and(|s| s.focus == dir);
+        // Also sent for the current folder: another one may already be on its way.
+        self.worker.open(dir);
+        self.selected = None;
+        self.pending = (!is_open).then_some(dir);
+        self.follow = follow;
+        if follow {
+            self.moved = false;
+            self.reframe |= is_open;
+        }
+    }
+
+    /// The opened folder and the one around it.
+    fn focus_box(&self) -> Option<(&SceneBox, Option<&SceneBox>)> {
+        let scene = self.animation.scene()?;
+        let focus = scene.boxes.iter().find(|b| b.dir == scene.focus)?;
+        let parent = scene.boxes.iter().find(|b| Some(b.dir) == focus.parent);
+        Some((focus, parent))
+    }
+
+    fn frame_folder(&mut self) {
+        let Some((focus, _)) = self.focus_box() else {
+            return;
+        };
+        let (mut center, mut half) = (focus.center, focus.half);
+        let size = self.animation.scale;
+        if self.scanning() && focus.parent.is_none() {
+            // Leave room for the disc.
+            match (self.view, self.flat) {
+                (View::Tree, flat) => {
+                    half[0] = half[0].max(size * 0.46);
+                    if !flat {
+                        half[2] = half[2].max(size * 0.46);
+                    }
+                }
+                (View::Boxes, true) => {
+                    half = [half[0].max(size * 0.95), half[1], half[2].max(size * 0.95)];
+                }
+                (View::Cloud, true) => {
+                    half = [half[0].max(size * 0.87), half[1].max(size * 0.87), half[2]];
+                }
+                (_, false) => {
+                    let above = size * 0.55 - half[1];
+                    center[1] += above / 2.0;
+                    half[1] += above / 2.0;
+                }
+            }
+        }
+        self.camera.frame(center, half, TOP, BOTTOM);
+    }
+
+    fn set_search(&mut self, text: String) {
+        self.worker.search(text.trim());
+        self.search = text;
+        if self.search.trim().is_empty() {
+            self.found = None;
+        }
+    }
+
+    /// Opens the folder of a line in a list and marks the file.
+    fn open_row(&mut self, row: &Row) {
+        if let Some(dir) = row.dir {
+            self.open(dir, true);
+        }
+        self.selected = row.node.filter(|_| row.dir != row.node);
+    }
+
+    fn toggle_highlight(&mut self, t: FileType) {
+        self.highlight = (self.highlight != Some(t)).then_some(t);
+    }
+
+    /// The camera follows once the new scene arrives.
+    fn arrange(&mut self, view: View, flat: bool) {
+        self.view = view;
+        self.flat = flat;
+        self.worker.arrange(self.arrangement());
+    }
+
+    fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            view: self.view,
+            flat: self.flat,
+            budget: self.quality.budget(),
+        }
+    }
+
+    fn rescan(&mut self, ctx: &egui::Context) {
+        self.worker = start_worker(ctx, &self.root, self.arrangement());
+        self.info = None;
+        self.animation = Animation::new();
+        self.selected = None;
+        self.set_search(String::new());
+        self.hover = None;
+        self.hover_text = None;
+        self.pending = None;
+        self.follow = true;
+        self.moved = false;
+    }
+
+    fn navigate(&mut self, ui: &egui::Ui, response: &egui::Response, origin: Pos2) {
+        let drag = response.drag_delta();
+        if drag != Vec2::ZERO {
+            let (dx, dy) = (f64::from(drag.x), f64::from(drag.y));
+            if self.flat || response.dragged_by(egui::PointerButton::Secondary) {
+                self.camera.pan(dx, dy);
+            } else {
+                self.camera.rotate(dx, dy);
+            }
+            self.moved = true;
+            self.interacting = true;
+        }
+        if let Some(pointer) = response.hover_pos() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+            let factor = (-f64::from(scroll) * 0.004).exp() / f64::from(pinch);
+            if factor != 1.0 {
+                self.interacting = true;
+                let at = pointer - origin;
+                self.zoom(factor, [f64::from(at.x), f64::from(at.y)]);
+            }
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.search.is_empty() {
+            self.set_search(String::new());
+        } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && let Some((focus, _)) = self.focus_box()
+            && let Some(parent) = focus.parent
+        {
+            self.open(parent, true);
+        }
+    }
+
+    /// Zooming in opens the folder under the pointer, zooming out closes it again.
+    fn zoom(&mut self, factor: f64, at: [f64; 2]) {
+        let Some((focus, parent)) = self.focus_box() else {
+            return;
+        };
+        let extent = |b: &SceneBox| b.half.into_iter().fold(0.0, f64::max);
+        let focus_size = extent(focus);
+        // Beyond these limits there is nothing to see.
+        let limits = [focus_size * 0.02, 400.0];
+        let factor = factor.clamp(
+            limits[0] / self.camera.goal.span,
+            limits[1] / self.camera.goal.span,
+        );
+        let enough = self.camera.size[0].min(self.camera.size[1]);
+        let radius = |b: &SceneBox| Some(extent(b) * self.camera.project(b.center)?.scale);
+        let Some(scene) = self.animation.scene() else {
+            return;
+        };
+        let children = || scene.boxes.iter().filter(|b| b.level == 1);
+        // What the pointer is on, and the place in the scene that should stay under it.
+        let (child, spot) = match scene.view {
+            View::Boxes => {
+                let spot = self.camera.spot(at, scene.center, Plane::Floor);
+                let contains = |b: &&SceneBox| {
+                    [0, 2]
+                        .iter()
+                        .all(|&i| (spot[i] - b.center[i]).abs() <= b.half[i])
+                };
+                (children().find(contains), spot)
+            }
+            View::Cloud => (None, self.camera.spot(at, scene.center, Plane::Facing)),
+            View::Tree => {
+                // Branches overlap on screen. Take the one whose middle is closest.
+                let nearest = children()
+                    .filter_map(|b| {
+                        let p = self.camera.project(b.center)?;
+                        let off = (p.x - at[0]).hypot(p.y - at[1]) / (extent(b) * p.scale);
+                        (off < 1.0).then_some((off, b))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, b)| b);
+                let anchor = nearest.unwrap_or(focus).center;
+                (nearest, self.camera.spot(at, anchor, Plane::Facing))
+            }
+        };
+        let next = if factor < 1.0 {
+            child.filter(|b| radius(b).is_some_and(|r| r > enough * 0.42))
+        } else {
+            parent
+                .filter(|_| scene.view != View::Cloud)
+                .filter(|b| radius(b).is_some_and(|r| r < enough * 0.38))
+        };
+        let next = next.map(|b| b.dir);
+        self.camera.zoom_to(factor, spot);
+        self.moved = true;
+        if let Some(dir) = next
+            && self.pending.is_none()
+        {
+            self.open(dir, false);
+        }
+    }
+
+    /// The point under the pointer that is closest to the viewer.
+    fn pick(&self, at: Vec2, now: f64) -> Option<usize> {
+        let scene = self.animation.scene()?;
+        let mut best: Option<(f64, usize)> = None;
+        for (i, p) in scene.points.iter().enumerate() {
+            if self.highlight.is_some_and(|t| t != p.file_type) {
+                continue;
+            }
+            let (pos, radius) = self.animation.point_at(i, now);
+            let Some(s) = self.camera.project(pos) else {
+                continue;
+            };
+            let reach = (radius * s.scale).clamp(0.85, 17.0) + 3.0;
+            let distance = (s.x - f64::from(at.x)).hypot(s.y - f64::from(at.y));
+            // Among small points that overlap, prefer the one closest to the pointer.
+            let rank = s.depth + self.camera.pose.span * distance / reach * 0.05;
+            if distance < reach && best.is_none_or(|(r, _)| rank < r) {
+                best = Some((rank, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    /// The direct subfolder of the opened folder that contains a point.
+    fn subfolder_of(&self, point: usize) -> Option<NodeId> {
+        let scene = self.animation.scene()?;
+        let mut dir = scene.points[point].dir;
+        loop {
+            let b = scene.boxes.iter().find(|b| b.dir == dir)?;
+            if b.level <= 1 {
+                return (dir != scene.focus).then_some(dir);
+            }
+            dir = b.parent?;
+        }
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui, now: f64) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let size = [f64::from(rect.width()), f64::from(rect.height())];
+        self.reframe |= size != self.camera.size && !self.moved;
+        self.camera.size = size;
+        if std::mem::take(&mut self.reframe) {
+            self.frame_folder();
+            if std::mem::take(&mut self.snap) {
+                self.camera.pose = self.camera.goal;
+            }
+        }
+        self.navigate(ui, &response, rect.min);
+
+        if self.animation.scene().is_some() {
+            let pixel = ui.ctx().pixels_per_point();
+            let fov = self.camera.pose.fov;
+            let canvas = [rect.width() * pixel, rect.height() * pixel];
+            // The shader divides by a depth that is measured in units of `scale` too.
+            let point_scale = f64::from(canvas[1]) / 2.0 / (fov / 2.0).tan();
+            let paint = ScenePaint {
+                geometry: Arc::clone(&self.geometry),
+                frame: Frame {
+                    matrix: self
+                        .camera
+                        .matrix(self.animation.origin, self.animation.scale),
+                    colors: Default::default(),
+                    canvas,
+                    point_scale: point_scale as f32,
+                    time: (now - self.animation.started) as f32,
+                    duration: self.animation.duration,
+                    pixel,
+                    highlight: self.highlight.map_or(8, |t| t as u32),
+                    padding: 0,
+                },
+            };
+            ui.painter()
+                .add(egui_wgpu::Callback::new_paint_callback(rect, paint));
+        }
+
+        let on_label = self.labels(ui, rect, now);
+        self.header(ui, rect);
+        self.controls(ui, rect);
+        if !on_label {
+            self.point_under_pointer(ui, rect, &response, now);
+        }
+        if response.secondary_clicked() {
+            self.menu_node = match (self.hover, self.animation.scene()) {
+                (Some(PointKey::File(node) | PointKey::Rest(node)), _) => node,
+                (None, Some(scene)) => scene.focus,
+                (None, None) => Tree::ROOT,
+            };
+        }
+        node_menu(&response, self.menu_node, &self.worker);
+        self.mark_selected(ui, rect, now);
+    }
+
+    /// Draws a ring around the file that was clicked in a list.
+    fn mark_selected(&self, ui: &egui::Ui, rect: Rect, now: f64) {
+        let (Some(node), Some(scene)) = (self.selected, self.animation.scene()) else {
+            return;
+        };
+        let index_of = |key| scene.points.iter().position(|p| p.key == key);
+        // Small files have no point of their own. Mark the one they are combined in.
+        let Some(index) = index_of(PointKey::File(node))
+            .or_else(|| index_of(PointKey::Rest(scene.focus)).filter(|_| self.pending.is_none()))
+        else {
+            return;
+        };
+        let (pos, radius) = self.animation.point_at(index, now);
+        if let Some(p) = self.camera.project(pos) {
+            let at = rect.min + vec2(p.x as f32, p.y as f32);
+            let radius = (radius * p.scale).clamp(0.85, 17.0) as f32 + 6.0;
+            ui.painter().with_clip_rect(rect).circle_stroke(
+                at,
+                radius,
+                Stroke::new(2.0, Color32::WHITE),
+            );
+        }
+    }
+
+    fn point_under_pointer(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        response: &egui::Response,
+        now: f64,
+    ) {
+        let pointer = response.hover_pos().filter(|_| !response.dragged());
+        let point = pointer.and_then(|p| self.pick(p - rect.min, now));
+        let key = point.and_then(|i| Some(self.animation.scene()?.points[i].key));
+        if key != self.hover {
+            self.hover = key;
+            self.hover_text = None;
+            if let Some(key) = key {
+                self.worker.hover(key);
+            }
+        }
+        let (Some(pointer), Some(point)) = (pointer, point) else {
+            return;
+        };
+        if let Some(dir) = self.subfolder_of(point) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                self.open(dir, true);
+                return;
+            }
+        }
+        let Some(hover) = self.hover_text.as_ref().filter(|h| Some(h.key) == key) else {
+            return;
+        };
+        let Some(scene) = self.animation.scene() else {
+            return;
+        };
+        let p = &scene.points[point];
+        let title = match p.key {
+            PointKey::File(_) => hover.title.clone(),
+            PointKey::Rest(_) => format!("{}, {}", text::smaller(p.count), text::size(p.bytes)),
+        };
+        tooltip(ui, rect, pointer, &format!("{title}\n{}", hover.path));
+    }
+
+    /// Names of the folders. Returns whether the pointer is on one of them.
+    fn labels(&mut self, ui: &mut egui::Ui, rect: Rect, now: f64) -> bool {
+        let Some(scene) = self.animation.scene().cloned() else {
+            return false;
+        };
+        let free = Rect::from_min_max(
+            rect.min + vec2(4.0, TOP as f32 - 16.0),
+            rect.max - vec2(4.0, BOTTOM as f32 - 8.0),
+        );
+        let mut wanted: Vec<(usize, Option<NodeId>, String, u64)> = scene
+            .boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let name = b.label.as_ref().filter(|_| b.bytes > 0)?;
+                Some((
+                    i,
+                    Some(b.dir),
+                    format!("{name}  {}", text::size(b.bytes)),
+                    b.bytes,
+                ))
+            })
+            .collect();
+        wanted.sort_by_key(|w| std::cmp::Reverse(w.3));
+        if scene.unread.is_some() {
+            wanted.insert(0, (scene.boxes.len(), None, text::unread().to_owned(), 0));
+        }
+
+        let mut wanted: Vec<Label> = wanted
+            .into_iter()
+            .map(|(index, dir, text, _)| {
+                let (center, half) = self.animation.box_at(index, now);
+                Label {
+                    text,
+                    pos: [center[0], center[1] + half[1], center[2]],
+                    action: dir.map(Action::Open),
+                    beside: false,
+                }
+            })
+            .collect();
+        wanted.extend(scene.labels.iter().map(|l| {
+            let (name, action) = match &l.text {
+                LabelText::Folder(dir, name) => (name.as_str(), Some(Action::Open(*dir))),
+                LabelText::Type(t) => (text::file_type(*t), Some(Action::Highlight(*t))),
+                LabelText::New => (text::new(), None),
+                LabelText::Old => (text::old(), None),
+            };
+            Label {
+                text: match l.bytes {
+                    0 => name.to_owned(),
+                    bytes => format!("{name}  {}", text::size(bytes)),
+                },
+                pos: l.pos,
+                action,
+                beside: scene.view == View::Tree,
+            }
+        }));
+
+        let mut used: Vec<Rect> = Vec::new();
+        let mut hovered = false;
+        for Label {
+            text: label,
+            pos,
+            action,
+            beside,
+        } in wanted
+        {
+            let Some(p) = self.camera.project(pos) else {
+                continue;
+            };
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(label, FontId::proportional(14.0), Color32::WHITE);
+            let mut at = rect.min + vec2(p.x as f32, p.y as f32);
+            if beside {
+                // Next to the branch, not on top of it.
+                let side = if at.x < rect.center().x { -1.0 } else { 1.0 };
+                at.x += side * (galley.size().x / 2.0 + 18.0);
+            }
+            let place = Rect::from_center_size(at, galley.size() + vec2(12.0, 6.0));
+            if !free.contains_rect(place) || used.iter().any(|u| u.expand(2.0).intersects(place)) {
+                continue;
+            }
+            used.push(place);
+            let mut fill = LABEL;
+            if let Some(action) = action {
+                let id = ui.scope_id().with(("label", label_id(&action)));
+                let response = ui
+                    .interact(place, id, Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.hovered() {
+                    hovered = true;
+                    fill = HOVERED;
+                }
+                if let Action::Open(dir) = action {
+                    node_menu(&response, dir, &self.worker);
+                }
+                if response.clicked() {
+                    match action {
+                        Action::Open(dir) => self.open(dir, true),
+                        Action::Highlight(t) => self.toggle_highlight(t),
+                    }
+                }
+            }
+            ui.painter().rect_filled(place, 3.0, fill);
+            ui.painter()
+                .galley(place.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+        }
+        hovered
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(info) = self.info.clone() else {
+            return;
+        };
+        let area = rect.shrink2(vec2(MARGIN, 14.0));
+        let mut open = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                self.leaving |= link(ui, text::drives()).clicked();
+                for (dir, name) in &info.crumbs {
+                    ui.label("›");
+                    let link = link(ui, name);
+                    node_menu(&link, *dir, &self.worker);
+                    if link.clicked() {
+                        open = Some(*dir);
+                    }
+                }
+            });
+            if let State::Failed(message) = &info.state {
+                ui.label(message);
+                return;
+            }
+            ui.label(egui::RichText::new(text::size(info.bytes)).size(42.0));
+            ui.label(match info.state {
+                State::Scanning => text::scanning(info.files),
+                State::Stopped => text::stopped(info.files),
+                _ => format!("{}. {}", text::files(info.files), text::hint(self.view)),
+            });
+        });
+        if let Some(dir) = open {
+            self.open(dir, true);
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let area = Rect::from_min_max(
+            pos2(rect.min.x + MARGIN, rect.max.y - 56.0),
+            rect.max - vec2(MARGIN, 14.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().button_padding = vec2(13.0, 7.0);
+                for (label, view) in [
+                    (text::boxes(), View::Boxes),
+                    (text::cloud(), View::Cloud),
+                    (text::tree(), View::Tree),
+                ] {
+                    if choice(ui, label, self.view == view).clicked() {
+                        self.arrange(view, self.flat);
+                    }
+                }
+                ui.add_space(8.0);
+                for (label, flat) in [("3D", false), ("2D", true)] {
+                    if choice(ui, label, self.flat == flat).clicked() {
+                        self.arrange(self.view, flat);
+                    }
+                }
+                ui.add_space(8.0);
+                let scanning = self.scanning();
+                let label = if scanning {
+                    text::stop()
+                } else {
+                    text::rescan()
+                };
+                if ui.add(outlined(label)).clicked() {
+                    if scanning {
+                        self.worker.stop();
+                    } else {
+                        self.rescan(ui.ctx());
+                    }
+                }
+            });
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        self.search_field(ui);
+        ui.add_space(12.0);
+
+        let mut clicked = None;
+        if self.search.trim().is_empty() {
+            if let Some(info) = &self.info {
+                let title = if info.lists_folders {
+                    text::folders()
+                } else {
+                    text::largest_files()
+                };
+                clicked = self.list(ui, title, &info.rows);
+                ui.add_space(8.0);
+                for note in &info.notes {
+                    ui.label(note);
+                }
+            }
+        } else if let Some(found) = &self.found {
+            if found.total == 0 {
+                ui.label(text::nothing_found());
+            } else {
+                let height = ui.available_height() - 250.0;
+                clicked = egui::ScrollArea::vertical()
+                    .max_height(height.max(150.0))
+                    .show(ui, |ui| {
+                        self.list(ui, &text::matches(found.total), &found.rows)
+                    })
+                    .inner;
+            }
+        }
+        if let Some(row) = clicked {
+            self.open_row(&row);
+        }
+
+        ui.add_space(16.0);
+        ui.label(egui::RichText::new(text::file_types()).size(17.0));
+        for t in FileType::ALL {
+            if type_row(ui, t, self.highlight == Some(t)).clicked() {
+                self.toggle_highlight(t);
+            }
+        }
+    }
+
+    fn search_field(&mut self, ui: &mut egui::Ui) {
+        let mut text = self.search.clone();
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text(text::search())
+                .desired_width(f32::INFINITY)
+                .margin(vec2(8.0, 7.0)),
+        );
+        let find = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
+        if ui.input_mut(|i| i.consume_shortcut(&find)) {
+            field.request_focus();
+        }
+        if text != self.search {
+            self.set_search(text);
+        }
+    }
+
+    /// Returns the line that was clicked.
+    fn list(&self, ui: &mut egui::Ui, title: &str, rows: &[Row]) -> Option<Row> {
+        ui.label(egui::RichText::new(title).size(17.0));
+        ui.add_space(4.0);
+        let most = rows.iter().map(|r| r.bytes).max().unwrap_or(0).max(1);
+        let mut clicked = None;
+        for row in rows {
+            let selected = row.node.is_some() && row.node == self.selected;
+            let response = list_row(ui, row, most, selected);
+            if let Some(node) = row.node {
+                node_menu(&response, node, &self.worker);
+            }
+            if response.clicked() {
+                clicked = Some(row.clone());
+            }
+        }
+        clicked
+    }
+
+    /// Returns whether the user wants to go back to the start page.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        let now = self.started.elapsed().as_secs_f64();
+        // After a pause without frames, continue smoothly instead of jumping.
+        let frame_time = now - self.last_frame;
+        let step = frame_time.min(0.05);
+        self.last_frame = now;
+        self.receive(ui.ctx(), now);
+        let turning = if self.animate {
+            self.camera.advance(step)
+        } else {
+            self.camera.pose = self.camera.goal;
+            false
+        };
+
+        egui::Panel::right("side")
+            .exact_size(292.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(16.0))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::BLACK))
+            .show(ui, |ui| self.canvas(ui, now));
+
+        // Only after a frame that asked for the next one does the time in between say something
+        // about the speed. Otherwise the app may just have been waiting for something to do.
+        if self.was_moving && self.quality.frame(frame_time) {
+            self.worker.arrange(self.arrangement());
+        }
+        self.was_moving = turning
+            || std::mem::take(&mut self.interacting)
+            || self.animation.is_moving(now)
+            || self.camera.pose != self.camera.goal;
+        if self.was_moving {
+            ui.ctx().request_repaint();
+        }
+        self.leaving
+    }
+}
+
+fn start_worker(ctx: &egui::Context, root: &std::path::Path, how: Arrangement) -> Worker {
+    let ctx = ctx.clone();
+    Worker::start(root.to_owned(), how, move || ctx.request_repaint())
+}
+
+struct Label {
+    text: String,
+    pos: [f64; 3],
+    action: Option<Action>,
+    /// Next to the position instead of on top of it.
+    beside: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Open(NodeId),
+    Highlight(FileType),
+}
+
+/// Tells labels apart, for egui.
+fn label_id(action: &Action) -> (Option<NodeId>, Option<u32>) {
+    match action {
+        Action::Open(dir) => (Some(*dir), None),
+        Action::Highlight(t) => (None, Some(*t as u32)),
+    }
+}
+
+fn choice(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    ui.add(outlined(label).fill(if active { ACTIVE } else { Color32::BLACK }))
+}
+
+fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Label::new(text).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Context menu for a file or folder.
+fn node_menu(response: &egui::Response, node: NodeId, worker: &Worker) {
+    response.context_menu(|ui| {
+        for (label, purpose) in [
+            (text::show_in_explorer(), Purpose::Show),
+            (text::copy_path(), Purpose::Copy),
+        ] {
+            if ui.button(label).clicked() {
+                worker.path(purpose, node);
+                ui.close();
+            }
+        }
+    });
+}
+
+fn list_row(ui: &mut egui::Ui, row: &Row, most: u64, selected: bool) -> egui::Response {
+    let sense = if row.node.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), sense);
+    if row.node.is_some() {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if selected || (row.node.is_some() && response.hovered()) {
+        let fill = if selected { ACTIVE } else { HOVERED };
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let inner = rect.shrink2(vec2(6.0, 5.0));
+    let size = ui.painter().text(
+        inner.right_top(),
+        Align2::RIGHT_TOP,
+        text::size(row.bytes),
+        FontId::proportional(15.0),
+        Color32::WHITE,
+    );
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        row.name.clone(),
+        FontId::proportional(15.0),
+        Color32::WHITE,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(size.min.x - inner.min.x - 10.0);
+    let name = ui.painter().layout_job(job);
+    ui.painter().galley(inner.min, name, Color32::WHITE);
+
+    let mut x = inner.min.x;
+    for t in FileType::ALL {
+        let width = inner.width() * (row.by_type[t as usize] as f64 / most as f64) as f32;
+        let bar = Rect::from_min_size(pos2(x, inner.max.y - 6.0), vec2(width, 6.0));
+        ui.painter().rect_filled(bar, 0.0, type_color(t));
+        x += width;
+    }
+    response
+}
+
+fn type_row(ui: &mut egui::Ui, t: FileType, active: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 23.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if active || response.hovered() {
+        let fill = if active { ACTIVE } else { HOVERED };
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let left = rect.left_center();
+    ui.painter()
+        .circle_filled(left + vec2(13.0, 0.0), 5.5, type_color(t));
+    ui.painter().text(
+        left + vec2(26.0, 0.0),
+        Align2::LEFT_CENTER,
+        text::file_type(t),
+        FontId::proportional(15.0),
+        Color32::WHITE,
+    );
+    response
+}
+
+fn type_color(t: FileType) -> Color32 {
+    let [r, g, b] = color(t);
+    Color32::from_rgb(r, g, b)
+}
+
+fn tooltip(ui: &egui::Ui, canvas: Rect, pointer: Pos2, text: &str) {
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(14.0),
+        Color32::WHITE,
+        320.0,
+    );
+    let size = galley.size() + vec2(20.0, 12.0);
+    let min = pos2(
+        (pointer.x + 14.0).min(canvas.max.x - size.x - 6.0),
+        (pointer.y - size.y - 10.0).max(canvas.min.y + 6.0),
+    );
+    let rect = Rect::from_min_size(min, size);
+    ui.painter().rect(
+        rect,
+        4.0,
+        Color32::BLACK,
+        Stroke::new(1.0, LINE),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(min + vec2(10.0, 6.0), galley, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Duration;
+
+    /// The app without a window. Input goes in as events, like from the real mouse.
+    struct Harness {
+        app: Analysis,
+        ctx: egui::Context,
+        pointer: Pos2,
+        copied: Option<String>,
+        _folder: tempfile::TempDir,
+    }
+
+    impl Harness {
+        fn new() -> Harness {
+            let folder = tempfile::tempdir().unwrap();
+            for (dir, bytes) in [("big", 900_000), ("small", 300_000)] {
+                let dir = folder.path().join(dir);
+                fs::create_dir_all(dir.join("inner")).unwrap();
+                fs::write(dir.join("inner").join("film.mp4"), vec![0; bytes]).unwrap();
+                fs::write(dir.join("own.zip"), vec![0; bytes / 3]).unwrap();
+            }
+            let path = folder.path().to_owned();
+            Harness::with_folder(folder, &path)
+        }
+
+        fn with_folder(folder: tempfile::TempDir, path: &std::path::Path) -> Harness {
+            let ctx = egui::Context::default();
+            let mut app = Analysis::new(&ctx, path.to_owned());
+            app.animate = false;
+            let mut harness = Harness {
+                app,
+                ctx,
+                pointer: pos2(1.0, 1.0),
+                copied: None,
+                _folder: folder,
+            };
+            harness.until(|app| !app.scanning() && app.animation.scene().is_some());
+            harness.frame(vec![]);
+            harness
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                time: Some(self.app.started.elapsed().as_secs_f64()),
+                events,
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(input, |ui| {
+                self.app.show(ui);
+            });
+            for command in &output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    self.copied = Some(text.clone());
+                }
+            }
+            // Nothing is painted, so nobody else takes the font textures.
+            output.textures_delta.clear();
+        }
+
+        fn until(&mut self, done: impl Fn(&Analysis) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(&self.app) {
+                assert!(Instant::now() < deadline, "timed out");
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn arrange(&mut self, view: View, flat: bool) {
+            self.app.arrange(view, flat);
+            self.until(|app| {
+                let scene = app.animation.scene().unwrap();
+                (scene.view, scene.flat) == (view, flat)
+            });
+            self.frame(vec![]);
+        }
+
+        fn point_at(&mut self, at: Pos2) {
+            self.pointer = at;
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![]);
+        }
+
+        fn click(&mut self, at: Pos2) {
+            self.point_at(at);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+        }
+
+        fn drag(&mut self, from: Pos2, by: Vec2) {
+            self.point_at(from);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![button(from, true)]);
+            self.frame(vec![egui::Event::PointerMoved(from + by)]);
+            self.frame(vec![button(from + by, false)]);
+        }
+
+        fn wheel(&mut self, lines: f32) {
+            self.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, lines),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Default::default(),
+            }]);
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(8));
+                self.frame(vec![]);
+            }
+        }
+
+        fn escape(&mut self) {
+            self.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+        }
+
+        fn opened(&self) -> String {
+            let info = self.app.info.as_ref().unwrap();
+            info.crumbs.last().unwrap().1.clone()
+        }
+
+        fn until_opened(&mut self, name: &str) {
+            self.until(|app| {
+                let info = app.info.as_ref().unwrap();
+                app.pending.is_none() && info.crumbs.last().unwrap().1 == name
+            });
+        }
+
+        /// Where a box appears on screen.
+        fn place_of(&self, name: &str) -> Pos2 {
+            let scene = self.app.animation.scene().unwrap();
+            let b = scene
+                .boxes
+                .iter()
+                .find(|b| b.label.as_deref() == Some(name))
+                .unwrap();
+            let p = self.app.camera.project(b.center).unwrap();
+            pos2(p.x as f32, p.y as f32)
+        }
+    }
+
+    const SEARCH: Pos2 = pos2(1100.0, 30.0);
+    const FIRST_ROW: Pos2 = pos2(1100.0, 100.0);
+    const BUTTON_2D: Pos2 = pos2(352.0, 764.0);
+
+    #[test]
+    fn list_opens_folders_and_escape_returns() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        h.click(FIRST_ROW);
+        h.until_opened("big");
+        h.click(FIRST_ROW);
+        h.until_opened("inner");
+        // Files cannot be opened.
+        h.click(FIRST_ROW);
+        assert!(h.app.pending.is_none());
+        h.escape();
+        h.until_opened("big");
+        h.escape();
+        h.until_opened(&top);
+        h.escape();
+        assert!(h.app.pending.is_none());
+    }
+
+    #[test]
+    fn search_finds_and_marks_a_file() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        h.click(SEARCH);
+        h.frame(vec![egui::Event::Text("own".to_owned())]);
+        h.until(|app| app.found.is_some());
+        let found = h.app.found.clone().unwrap();
+        assert_eq!(found.total, 2);
+        assert_eq!(found.rows[0].name, "own.zip");
+        h.click(FIRST_ROW);
+        h.until_opened("big");
+        assert_eq!(h.app.selected, found.rows[0].node);
+        // The first Esc ends the search, the second one goes up.
+        h.escape();
+        assert_eq!((h.app.search.as_str(), h.app.pending), ("", None));
+        assert!(h.app.found.is_none());
+        h.escape();
+        h.until_opened(&top);
+        assert!(h.app.selected.is_none());
+    }
+
+    #[test]
+    fn context_menu_copies_the_path() {
+        let mut h = Harness::new();
+        h.point_at(FIRST_ROW);
+        for pressed in [true, false] {
+            h.frame(vec![egui::Event::PointerButton {
+                pos: FIRST_ROW,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        h.frame(vec![]);
+        // The menu opens below the pointer. "Copy path" is its second entry.
+        for y in (10..90).step_by(6) {
+            h.click(FIRST_ROW + vec2(30.0, y as f32));
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(4));
+                h.frame(vec![]);
+            }
+            if h.copied.is_some() {
+                break;
+            }
+            for pressed in [true, false] {
+                h.frame(vec![egui::Event::PointerButton {
+                    pos: FIRST_ROW,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+        }
+        let copied = h.copied.clone().expect("nothing copied");
+        assert!(
+            copied.ends_with("big") && !copied.starts_with(r"\\?"),
+            "{copied}"
+        );
+    }
+
+    #[test]
+    fn wheel_opens_and_closes_folders() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        for flat in [false, true] {
+            h.arrange(View::Boxes, flat);
+            h.point_at(h.place_of("small"));
+            for _ in 0..40 {
+                if h.opened() == "small" {
+                    break;
+                }
+                h.wheel(1.0);
+            }
+            assert_eq!(h.opened(), "small");
+            for _ in 0..60 {
+                if h.opened() == top {
+                    break;
+                }
+                h.wheel(-1.0);
+            }
+            assert_eq!(h.opened(), top);
+        }
+    }
+
+    #[test]
+    fn dragging_turns_in_3d_and_moves_in_2d() {
+        let mut h = Harness::new();
+        let before = h.app.camera.goal;
+        h.drag(pos2(300.0, 600.0), vec2(80.0, 0.0));
+        assert_ne!(h.app.camera.goal.yaw, before.yaw);
+        assert_eq!(h.app.camera.goal.target, before.target);
+
+        h.click(BUTTON_2D);
+        assert!(h.app.flat);
+        h.until(|app| app.animation.scene().unwrap().flat);
+        h.frame(vec![]);
+        let before = h.app.camera.goal;
+        h.drag(pos2(300.0, 600.0), vec2(80.0, 0.0));
+        assert_eq!(h.app.camera.goal.yaw, before.yaw);
+        assert!(h.app.camera.goal.target[0] < before.target[0]);
+    }
+
+    #[test]
+    fn point_shows_its_name_and_opens_its_folder() {
+        let mut h = Harness::new();
+        let scene = h.app.animation.scene().unwrap().clone();
+        // Folder names may cover some of the points, depending on the order of the scan.
+        let point = scene.points.iter().enumerate().find_map(|(i, p)| {
+            let at = h.app.camera.project(h.app.animation.point_at(i, 1e9).0)?;
+            h.point_at(pos2(at.x as f32, at.y as f32));
+            (h.app.hover == Some(p.key)).then_some(p)
+        });
+        let point = point.expect("all points are covered");
+        h.until(|app| app.hover_text.is_some());
+        let title = h.app.hover_text.clone().unwrap().title;
+        let name = match point.file_type {
+            FileType::Video => "film.mp4",
+            _ => "own.zip",
+        };
+        assert!(title.starts_with(name), "{title}");
+
+        let top = h.opened();
+        h.click(h.pointer);
+        h.until(|app| app.pending.is_none() && app.info.as_ref().unwrap().crumbs.len() == 2);
+        assert_ne!(h.opened(), top);
+    }
+
+    #[test]
+    fn opening_by_wheel_keeps_the_folder_in_place() {
+        let folder = tempfile::tempdir().unwrap();
+        for i in 0..12 {
+            for (name, bytes) in [("big", 1_500_000), ("small", 60_000)] {
+                let dir = folder.path().join(format!("{name}{i}"));
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("f.zip"), vec![0; bytes]).unwrap();
+            }
+        }
+        for flat in [false, true] {
+            let mut h = Harness::with_folder(tempfile::tempdir().unwrap(), folder.path());
+            h.arrange(View::Boxes, flat);
+            let scene = h.app.animation.scene().unwrap().clone();
+            let small = scene.boxes.iter().filter(|b| b.level == 1);
+            let small = small.min_by_key(|b| b.bytes).unwrap().dir;
+            let center = |h: &Harness| {
+                let scene = h.app.animation.scene().unwrap();
+                let b = scene.boxes.iter().find(|b| b.dir == small).unwrap();
+                h.app
+                    .camera
+                    .project(b.center)
+                    .map(|p| pos2(p.x as f32, p.y as f32))
+            };
+            let mut before = center(&h).unwrap();
+            for _ in 0..80 {
+                h.point_at(center(&h).unwrap());
+                h.wheel(1.0);
+                h.until(|app| app.pending.is_none());
+                if h.app.animation.scene().unwrap().focus == small {
+                    break;
+                }
+                before = center(&h).unwrap();
+            }
+            assert_eq!(h.app.animation.scene().unwrap().focus, small);
+            let after = center(&h).unwrap();
+            assert!((after - before).length() < 40.0, "{before:?} -> {after:?}");
+        }
+    }
+
+    #[test]
+    fn every_view_fits_the_window_and_keeps_the_folder() {
+        let mut h = Harness::new();
+        h.click(FIRST_ROW);
+        h.until_opened("big");
+        for flat in [false, true] {
+            for view in [View::Cloud, View::Tree, View::Boxes] {
+                h.arrange(view, flat);
+                assert_eq!(h.opened(), "big");
+                let scene = h.app.animation.scene().unwrap().clone();
+                for p in scene.points.iter().filter(|p| !p.dimmed) {
+                    let at = h.app.camera.project(p.pos).unwrap();
+                    let inside = (0.0..988.0).contains(&at.x) && (100.0..760.0).contains(&at.y);
+                    assert!(inside, "{view:?} flat {flat}: {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn growing_tree_stays_in_view() {
+        for flat in [false, true] {
+            let windows = std::path::Path::new(r"C:\Windows");
+            let ctx = egui::Context::default();
+            let mut app = Analysis::new(&ctx, windows.to_owned());
+            app.animate = false;
+            app.arrange(View::Tree, flat);
+            let mut h = Harness {
+                app,
+                ctx,
+                pointer: pos2(1.0, 1.0),
+                copied: None,
+                _folder: tempfile::tempdir().unwrap(),
+            };
+            h.until(|app| {
+                let grown = |s: &Arc<Scene>| s.view == View::Tree && s.points.len() > 2000;
+                app.animation.scene().is_some_and(grown)
+            });
+            h.frame(vec![]);
+            for p in &h.app.animation.scene().unwrap().points {
+                let at = h.app.camera.project(p.pos).expect("behind the camera");
+                let inside = (0.0..988.0).contains(&at.x) && (100.0..760.0).contains(&at.y);
+                assert!(inside, "flat {flat}: {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_opens_and_closes_branches() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        for flat in [false, true] {
+            h.arrange(View::Tree, flat);
+            let scene = h.app.animation.scene().unwrap().clone();
+            let info = h.app.info.clone().unwrap();
+            let small = info.rows.iter().find(|r| r.name == "small").unwrap().dir;
+            for _ in 0..60 {
+                let b = scene.boxes.iter().find(|b| Some(b.dir) == small).unwrap();
+                let at = h.app.camera.project(b.center).unwrap();
+                h.point_at(pos2(at.x as f32, at.y as f32));
+                h.wheel(1.0);
+                h.until(|app| app.pending.is_none());
+                if h.opened() != top {
+                    break;
+                }
+            }
+            assert_eq!(h.opened(), "small");
+            for _ in 0..60 {
+                h.wheel(-1.0);
+                h.until(|app| app.pending.is_none());
+                if h.opened() == top {
+                    break;
+                }
+            }
+            assert_eq!(h.opened(), top);
+        }
+    }
+
+    #[test]
+    fn changing_the_view_starts_from_the_current_picture() {
+        let mut h = Harness::new();
+        for name in ["small", "inner"] {
+            let rows = h.app.info.clone().unwrap().rows;
+            let dir = rows.iter().find(|r| r.name == name).unwrap().dir.unwrap();
+            h.app.open(dir, true);
+            h.until_opened(name);
+            h.frame(vec![]);
+        }
+        h.app.animate = true;
+        for view in [View::Cloud, View::Boxes, View::Tree] {
+            let film = |h: &Harness| {
+                let now = h.app.started.elapsed().as_secs_f64();
+                let scene = h.app.animation.scene().unwrap();
+                let i = scene.points.iter().position(|p| !p.dimmed).unwrap();
+                h.app
+                    .camera
+                    .project(h.app.animation.point_at(i, now).0)
+                    .unwrap()
+            };
+            let before = film(&h);
+            h.app.arrange(view, false);
+            h.until(|app| app.animation.scene().unwrap().view == view);
+            let after = film(&h);
+            let jump = (after.x - before.x).hypot(after.y - before.y);
+            assert!(jump < 80.0, "{view:?}: {before:?} -> {after:?}");
+            // Let everything arrive before the next change.
+            h.app.animate = false;
+            std::thread::sleep(Duration::from_millis(1600));
+            h.frame(vec![]);
+            h.app.animate = true;
+        }
+    }
+
+    #[test]
+    fn slow_dragging_lowers_the_number_of_points() {
+        let mut h = Harness::new();
+        let before = h.app.animation.scene().unwrap().clone();
+        h.point_at(pos2(300.0, 600.0));
+        h.frame(vec![egui::Event::PointerButton {
+            pos: h.pointer,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        for i in 0..45 {
+            std::thread::sleep(Duration::from_millis(40));
+            h.frame(vec![egui::Event::PointerMoved(pos2(
+                310.0 + 5.0 * i as f32,
+                600.0,
+            ))]);
+        }
+        assert!(h.app.quality.budget() < quality::FULL);
+        h.until(|app| !Arc::ptr_eq(app.animation.scene().unwrap(), &before));
+    }
+
+    /// Ten folders whose order of discovery is the opposite of their order by size.
+    fn ten_folders() -> winanalyzer_core::Tree {
+        use winanalyzer_core::{DirBatch, EntryKind, Tree};
+        let mut tree = Tree::new(std::path::Path::new("root"));
+        let mut batch = DirBatch::new();
+        for i in 0..10 {
+            batch.push(&[65 + i], EntryKind::Dir, 0, 0, 0);
+        }
+        tree.insert(Tree::ROOT, &batch);
+        for (i, dir) in tree
+            .children(Tree::ROOT)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+        {
+            let mut batch = DirBatch::new();
+            for f in 0..50 {
+                let bytes = (i as u64 + 1) * 1000;
+                batch.push(&[65 + f], EntryKind::File, bytes, bytes, 0);
+            }
+            tree.insert(dir, &batch);
+        }
+        tree
+    }
+
+    #[test]
+    fn opened_folder_stays_in_view_when_the_scan_ends() {
+        use winanalyzer_core::{Tree, ViewOptions, layout_boxes, layout_tree};
+        let tree = ten_folders();
+        for (layout, flat) in [
+            (
+                layout_boxes as fn(&Tree, NodeId, &ViewOptions) -> Scene,
+                false,
+            ),
+            (layout_tree, false),
+            (layout_tree, true),
+        ] {
+            for dir in tree.children(Tree::ROOT) {
+                for moved in [false, true] {
+                    let mut h = Harness::new();
+                    let scene = |finished| {
+                        let options = ViewOptions {
+                            budget: 1000,
+                            unread: 0,
+                            finished,
+                            flat,
+                            now: 0,
+                        };
+                        Arc::new(layout(&tree, dir, &options))
+                    };
+                    h.app.info.as_mut().unwrap().state = State::Scanning;
+                    h.app.show_scene(scene(false), true, 0.0);
+                    h.frame(vec![]);
+                    h.frame(vec![]);
+                    h.app.moved = moved;
+                    h.app.info.as_mut().unwrap().state = State::Done;
+                    h.app.show_scene(scene(true), true, 0.0);
+                    h.frame(vec![]);
+                    h.frame(vec![]);
+                    let scene = h.app.animation.scene().unwrap();
+                    let bright = || scene.points.iter().filter(|p| !p.dimmed);
+                    let seen = bright().filter(|p| {
+                        h.app.camera.project(p.pos).is_some_and(|at| {
+                            (0.0..988.0).contains(&at.x) && (60.0..800.0).contains(&at.y)
+                        })
+                    });
+                    let (seen, all) = (seen.count(), bright().count());
+                    // Branches change their shape a little, and the user's distance is kept.
+                    let least = if moved { 7 } else { 9 };
+                    assert!(seen * 10 >= all * least, "{seen} of {all}, moved {moved}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn growing_tree_leaves_a_moved_camera_alone() {
+        use winanalyzer_core::{Tree, ViewOptions, layout_tree};
+        let tree = ten_folders();
+        let mut h = Harness::new();
+        let options = ViewOptions {
+            budget: 1000,
+            unread: 0,
+            finished: false,
+            flat: false,
+            now: 0,
+        };
+        let scene = Arc::new(layout_tree(&tree, Tree::ROOT, &options));
+        h.app.info.as_mut().unwrap().state = State::Scanning;
+        h.app.show_scene(scene.clone(), true, 0.0);
+        h.frame(vec![]);
+        // Directly instead of by mouse: the worker does not know the folders of this scene.
+        h.app.camera.goal.span *= 0.5;
+        h.app.moved = true;
+        let goal = h.app.camera.goal;
+        h.app.show_scene(scene, true, 1.0);
+        h.frame(vec![]);
+        assert!((h.app.camera.goal.span / goal.span - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wheel_only_zooms_in_the_cloud() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        h.arrange(View::Cloud, false);
+        h.point_at(pos2(480.0, 400.0));
+        let before = h.app.camera.goal.span;
+        for _ in 0..15 {
+            h.wheel(1.0);
+        }
+        assert!(h.app.camera.goal.span < before / 2.0);
+        assert_eq!(h.opened(), top);
+    }
+
+    #[test]
+    fn rescan_shows_what_changed() {
+        let mut h = Harness::new();
+        let before = h.app.geometry.version();
+        let ctx = h.ctx.clone();
+        h.app.rescan(&ctx);
+        h.until(|app| !app.scanning() && app.animation.scene().is_some());
+        assert!(h.app.geometry.version() > before);
+        assert!(h.app.hover.is_none());
+    }
+
+    #[test]
+    fn points_can_be_hovered_while_they_move() {
+        let mut h = Harness::new();
+        let scene = h.app.animation.scene().unwrap().clone();
+        let now = h.app.started.elapsed().as_secs_f64();
+        let motion = Motion {
+            duration: 60.0,
+            spread: 0.0,
+            rising: false,
+            source: None,
+        };
+        h.app.animation.retarget(scene.clone(), now, &motion);
+        let found = scene.points.iter().any(|p| {
+            let at = h.app.camera.project(p.pos).unwrap();
+            h.point_at(pos2(at.x as f32, at.y as f32));
+            h.app.hover.is_some()
+        });
+        assert!(found);
+    }
+
+    #[test]
+    fn returning_cancels_a_pending_folder() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        let scene = h.app.animation.scene().unwrap().clone();
+        let other = scene.boxes.iter().find(|b| b.level == 1).unwrap().dir;
+        h.app.moved = true;
+        h.app.open(other, true);
+        h.app.open(scene.focus, true);
+        assert!(!h.app.moved);
+        for _ in 0..40 {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.app.animation.scene().unwrap().focus, scene.focus);
+        assert_eq!(h.opened(), top);
+    }
+
+    #[test]
+    fn opened_folder_is_in_view() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        for name in ["big", "small"] {
+            let at = h.place_of(name);
+            assert!(
+                (22.0..960.0).contains(&at.x) && (130.0..730.0).contains(&at.y),
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_folder_shows_a_message() {
+        let mut h = Harness::new();
+        h.app.root = PathBuf::from(r"C:\does\not\exist");
+        let ctx = h.ctx.clone();
+        h.app.rescan(&ctx);
+        h.until(|app| matches!(&app.info, Some(i) if matches!(i.state, State::Failed(_))));
+        h.frame(vec![]);
+        h.escape();
+        h.click(BUTTON_2D);
+    }
+}

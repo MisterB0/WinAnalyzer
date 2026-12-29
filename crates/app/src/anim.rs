@@ -5,6 +5,7 @@
 
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use winanalyzer_core::{NodeId, PointKey, Scene, View};
@@ -59,10 +60,12 @@ pub struct Motion {
 
 type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IdHasher>>;
 
+static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+
 pub struct Animation {
     pub origin: [f64; 3],
     pub scale: f64,
-    /// Increases with every new scene.
+    /// Different for every scene, also across animations. Tells the renderer what is new.
     pub version: u64,
     pub started: f64,
     pub duration: f32,
@@ -301,7 +304,7 @@ impl Animation {
         *self = Animation {
             origin,
             scale,
-            version: self.version + 1,
+            version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
             started: now,
             duration: motion.duration.max(1e-3),
             scene: Some(scene),
