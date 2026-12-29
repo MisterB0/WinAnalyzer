@@ -4,6 +4,7 @@
 
 mod anim;
 mod camera;
+mod quality;
 mod render;
 mod text;
 mod ui;

@@ -4,6 +4,7 @@
 mod batch;
 mod boxes;
 mod branches;
+mod cloud;
 mod detail;
 mod file_type;
 mod layout;
@@ -17,6 +18,7 @@ mod win;
 pub use batch::{DirBatch, EntryKind, EntryRef, ReadStatus};
 pub use boxes::layout_boxes;
 pub use branches::layout_tree;
+pub use cloud::layout_cloud;
 pub use file_type::FileType;
 pub use scan::{ScanError, ScanOptions, ScanResult, ScanStats, normalize_root, scan};
 pub use scene::{LabelText, PointKey, Scene, SceneBox, SceneLabel, ScenePoint, View, ViewOptions};
