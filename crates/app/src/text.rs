@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use winanalyzer_core::{FileType, ReadStatus, ScanError, View};
 
+use crate::actions::Obstacle;
+use crate::ask::Assistant;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     German,
@@ -65,6 +68,97 @@ texts! {
     nothing_found: "Nichts gefunden.", "Nothing found.";
     show_in_explorer: "Im Explorer zeigen", "Show in Explorer";
     copy_path: "Pfad kopieren", "Copy path";
+    open: "Öffnen", "Open";
+    in_explorer: "Im Explorer", "In Explorer";
+    recycle: "In den Papierkorb", "Recycle";
+    delete: "Endgültig löschen", "Delete for good";
+    cancel: "Abbrechen", "Cancel";
+    run: "Starten", "Run";
+    run_title: "Programm starten?", "Run this program?";
+    run_warning: "Diese Datei wird beim Öffnen ausgeführt. Starte nur, was du kennst.", "This file does something when it is opened. Only run what you know.";
+    recycle_title: "In den Papierkorb verschieben?", "Move to the recycle bin?";
+    delete_title: "Endgültig löschen?", "Delete for good?";
+    cannot_be_undone: "Das umgeht den Papierkorb und lässt sich nicht rückgängig machen.", "This bypasses the recycle bin and cannot be undone.";
+    understood: "Ja, ohne Papierkorb löschen", "Yes, delete without the recycle bin";
+    maybe_more: "Der Scan wurde abgebrochen. Es kann mehr darin sein als angezeigt.", "The scan was stopped. There may be more in it than shown.";
+    is_program: "Das gehört zu einem installierten Programm. Deinstalliere es besser über die Windows-Einstellungen, sonst bleiben Reste zurück.", "This belongs to an installed program. Better uninstall it in the Windows settings, or parts of it stay behind.";
+    is_in_cloud: "Das liegt in OneDrive und verschwindet auch in der Cloud und auf deinen anderen Geräten.", "This is in OneDrive and will also disappear from the cloud and your other devices.";
+    deleting: "Wird gelöscht …", "Deleting …";
+    is_recycled: "Im Papierkorb. Der Platz wird frei, wenn du ihn leerst.", "Moved to the recycle bin. Empty it to free the space.";
+    is_deleted: "Gelöscht.", "Deleted.";
+    not_deleted: "Nicht oder nur teilweise gelöscht. Wiederhole den Scan, um den aktuellen Stand zu sehen.", "Not deleted, or only in part. Scan again to see the current state.";
+    has_changed: "Das hat sich seit dem Scan geändert und wurde nicht angefasst. Wiederhole den Scan.", "This has changed since the scan and was not touched. Scan again.";
+    cannot_open: "Das ließ sich nicht öffnen.", "This could not be opened.";
+    question_copied: "Die Frage liegt auch in der Zwischenablage, falls das Eingabefeld leer bleibt.", "The question is also on the clipboard, in case the input field stays empty.";
+    settings: "Einstellungen", "Settings";
+    close: "Schließen", "Close";
+    reset: "Zurücksetzen", "Reset";
+    language: "Sprache", "Language";
+    like_windows: "Wie Windows", "Like Windows";
+    first_view: "Ansicht beim Start", "View at the start";
+    animations: "Animationen", "Animations";
+    on: "An", "On";
+    off: "Aus", "Off";
+    number_of_points: "Anzahl der Punkte", "Number of points";
+    automatic: "Automatisch", "Automatic";
+    few: "20.000", "20,000";
+    medium: "50.000", "50,000";
+    many: "100.000", "100,000";
+    before_recycling: "Vor dem Papierkorb", "Before recycling";
+    ask_first: "Nachfragen", "Ask";
+    do_not_ask: "Nicht nachfragen", "Do not ask";
+    assistant: "KI-Assistent", "AI assistant";
+    prompt: "Frage an die KI", "Question for the AI";
+    prompt_placeholders: "{path} und {size} werden durch Pfad und Größe ersetzt. Leer lassen für den Standardtext.", "{path} and {size} are replaced by path and size. Leave empty for the default text.";
+    default_prompt: "Bitte hilf mir, das hier ordentlich von meinem Windows-PC zu entfernen, mit allen Abhängigkeiten und Resten (Dienste, Autostart, Registry, AppData):\n\n{path}\nGröße: {size}\n\nErkläre mir zuerst, wozu es gehört und ob ich es gefahrlos entfernen kann. Nutze wenn möglich das offizielle Deinstallationsprogramm. Lösche nichts, bevor ich zugestimmt habe.", "Please help me remove this from my Windows PC properly, with all its dependencies and leftovers (services, autostart, registry, AppData):\n\n{path}\nSize: {size}\n\nFirst explain what it belongs to and whether I can remove it safely. Use the official uninstaller if there is one. Do not delete anything before I agree.";
+}
+
+pub fn ask(assistant: &str) -> String {
+    pick(
+        format!("{assistant} nach sauberer Deinstallation fragen"),
+        format!("Ask {assistant} for a clean uninstall"),
+    )
+}
+
+pub fn about_assistant(assistant: Assistant) -> &'static str {
+    match assistant {
+        Assistant::Claude => pick(
+            "Öffnet einen Chat mit vorbereiteter Frage, in der Claude-App oder im Browser. \
+             Claude erklärt dir die Schritte. Pfad und Größe stehen in der Frage.",
+            "Opens a chat with a prepared question, in the Claude app or the browser. Claude \
+             explains the steps. The question contains the path and size.",
+        ),
+        Assistant::ClaudeCode => pick(
+            "Öffnet eine Sitzung in der Claude-App, die selbst auf deinem PC arbeiten kann. \
+             Lies genau, was sie tun will, bevor du zustimmst.",
+            "Opens a session in the Claude app that can work on your PC itself. Read carefully \
+             what it wants to do before you agree.",
+        ),
+        Assistant::ChatGpt => pick(
+            "Öffnet ChatGPT im Browser. Die Frage wird dort womöglich sofort abgeschickt. Pfad \
+             und Größe stehen in der Frage.",
+            "Opens ChatGPT in the browser, which may send the question right away. It contains \
+             the path and size.",
+        ),
+    }
+}
+
+pub fn obstacle(obstacle: Obstacle) -> &'static str {
+    match obstacle {
+        Obstacle::Scanning => pick(
+            "Löschen geht, sobald der Scan fertig ist.",
+            "You can delete once the scan is done.",
+        ),
+        Obstacle::Busy => deleting(),
+        Obstacle::Root => pick(
+            "Wähle einen Ordner oder eine Datei darin aus.",
+            "Choose a folder or file inside of it.",
+        ),
+        Obstacle::Protected => pick(
+            "Geschützt: Windows oder dein Benutzerkonto braucht das.",
+            "Protected: Windows or your account needs this.",
+        ),
+    }
 }
 
 pub fn hint(view: View) -> &'static str {

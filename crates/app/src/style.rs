@@ -46,3 +46,43 @@ pub fn apply(ctx: &egui::Context) {
         }
     });
 }
+
+/// One of several buttons of which one is active.
+pub fn choice(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    ui.add(outlined(label).fill(if active { ACTIVE } else { Color32::BLACK }))
+}
+
+/// A page in front of everything else. Esc and clicks beside it close it.
+pub fn modal(name: &str, width: f32) -> Modal {
+    Modal {
+        inner: egui::Modal::new(egui::Id::unique(name))
+            .backdrop_color(Color32::from_black_alpha(170))
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::BLACK)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(8.0)
+                    .inner_margin(22.0),
+            ),
+        width,
+    }
+}
+
+pub struct Modal {
+    inner: egui::Modal,
+    width: f32,
+}
+
+impl Modal {
+    pub fn show<T>(
+        self,
+        ctx: &egui::Context,
+        content: impl FnOnce(&mut egui::Ui) -> T,
+    ) -> egui::ModalResponse<T> {
+        let width = self.width;
+        self.inner.show(ctx, |ui| {
+            ui.set_width(width);
+            content(ui)
+        })
+    }
+}

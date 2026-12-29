@@ -48,8 +48,13 @@ impl Start {
         }
     }
 
-    /// Returns what the user has chosen.
-    pub fn show(&mut self, ui: &mut egui::Ui, window: Option<&eframe::Frame>) -> Option<PathBuf> {
+    /// Returns what the user has chosen. Sets `settings` to open the settings.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        window: Option<&eframe::Frame>,
+        settings: &mut bool,
+    ) -> Option<PathBuf> {
         for row in &mut self.drives {
             if let Ok(drive) = row.incoming.try_recv() {
                 row.drive = drive.map_or(State::Unreadable, State::Ready);
@@ -59,6 +64,10 @@ impl Start {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(24.0))
             .show(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.spacing_mut().button_padding = vec2(13.0, 7.0);
+                    *settings |= ui.add(outlined(text::settings())).clicked();
+                });
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space((ui.available_height() * 0.16).min(120.0));
                     let margin = ((ui.available_width() - WIDTH) / 2.0).max(0.0);

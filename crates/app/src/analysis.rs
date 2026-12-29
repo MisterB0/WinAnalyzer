@@ -1,26 +1,30 @@
 //! One drive or folder: scene, labels, side panel and everything the mouse does.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use eframe::egui_wgpu::{self, wgpu::Device};
 use winanalyzer_core::{
-    FileType, LabelText, NodeId, PointKey, Scene, SceneBox, Tree, View, animations_enabled,
+    Deletion, FileType, LabelText, NodeId, PointKey, Scene, SceneBox, Tree, View,
 };
 
+use crate::actions::{self, About, Action, Dialog, Obstacle, is_program};
 use crate::anim::{Animation, Disc, Motion, is_other_world};
+use crate::ask;
 use crate::camera::{Camera, Plane, Pose};
 use crate::cull::Window;
-use crate::quality::{self, Quality};
+use crate::quality::Quality;
 use crate::render::{Frame, Geometry, ScenePaint, color};
+use crate::settings::Settings;
 use crate::shell;
-use crate::style::{ACTIVE, HOVERED, LINE, outlined};
+use crate::style::{ACTIVE, HOVERED, LINE, choice, outlined};
 use crate::text;
-use crate::worker::{Arrangement, Found, Hover, Info, Purpose, Row, State, Worker};
+use crate::worker::{Arrangement, Detail, Found, Hover, Info, Purpose, Row, State, Worker};
 
 const LABEL: Color32 = Color32::from_black_alpha(200);
 
@@ -78,13 +82,6 @@ fn pose(view: View, flat: bool) -> Pose {
     }
 }
 
-/// What is shown first.
-const FIRST: Arrangement = Arrangement {
-    view: View::Boxes,
-    flat: false,
-    budget: quality::FULL,
-};
-
 pub struct Analysis {
     root: PathBuf,
     worker: Worker,
@@ -117,8 +114,18 @@ pub struct Analysis {
     menu_was_open: bool,
     /// What the context menu of the scene is about.
     menu_node: NodeId,
-    /// The user wants to choose another drive.
-    leaving: bool,
+    settings: Settings,
+    /// About the selection, or about the opened folder without one.
+    detail: Option<Detail>,
+    asked_detail: Option<NodeId>,
+    dialog: Option<Dialog>,
+    /// What is being deleted in the background.
+    deleting: Option<(Detail, bool, Receiver<Outcome>)>,
+    /// Reports of what happened, and until when they are shown.
+    message: Option<(&'static str, f64)>,
+    messages: (Sender<&'static str>, Receiver<&'static str>),
+    next: Next,
+    window: isize,
     /// Requested folder whose scene has not arrived yet.
     pending: Option<NodeId>,
     /// Whether the camera should go to the opened folder once its scene arrives.
@@ -136,9 +143,19 @@ pub struct Analysis {
 
 impl Analysis {
     /// Without a device, nothing is drawn.
-    pub fn new(ctx: &egui::Context, device: Option<Device>, root: PathBuf) -> Analysis {
+    pub fn new(
+        ctx: &egui::Context,
+        device: Option<Device>,
+        root: PathBuf,
+        settings: &Settings,
+    ) -> Analysis {
+        let first = Arrangement {
+            view: settings.view(),
+            flat: settings.flat,
+            budget: Quality::new(settings.points()).budget(),
+        };
         Analysis {
-            worker: start_worker(ctx, &root, FIRST),
+            worker: start_worker(ctx, &root, first),
             root,
             info: None,
             device,
@@ -148,9 +165,9 @@ impl Analysis {
             waiting: None,
             last_pick: 0.0,
             camera: Camera::new(Pose::SOLID),
-            view: FIRST.view,
-            flat: FIRST.flat,
-            quality: Quality::new(),
+            view: first.view,
+            flat: first.flat,
+            quality: Quality::new(settings.points()),
             was_moving: false,
             interacting: false,
             highlight: None,
@@ -163,16 +180,37 @@ impl Analysis {
             search_has_focus: false,
             menu_was_open: false,
             menu_node: Tree::ROOT,
-            leaving: false,
+            settings: settings.clone(),
+            detail: None,
+            asked_detail: None,
+            dialog: None,
+            deleting: None,
+            message: None,
+            messages: mpsc::channel(),
+            next: Next::Stay,
+            window: 0,
             pending: None,
             follow: true,
             moved: false,
             reframe: false,
             snap: false,
-            animate: animations_enabled(),
+            animate: settings.animate(),
             started: Instant::now(),
             last_frame: 0.0,
         }
+    }
+
+    /// Takes over changed settings. The view only counts for the next start.
+    pub fn apply(&mut self, settings: &Settings) {
+        if settings.points != self.settings.points {
+            self.quality = Quality::new(settings.points());
+            self.worker.arrange(self.arrangement());
+        }
+        self.animate = settings.animate();
+        self.settings = settings.clone();
+        // The language might have changed.
+        self.worker.refresh();
+        self.asked_detail = None;
     }
 
     fn scanning(&self) -> bool {
@@ -194,9 +232,13 @@ impl Analysis {
         if let Some(found) = update.found.filter(|f| f.text == self.search.trim()) {
             self.found = Some(found);
         }
+        if let Some(detail) = update.detail.filter(|d| Some(d.node) == self.asked_detail) {
+            self.detail = Some(detail);
+        }
         for (purpose, path) in update.paths {
             match purpose {
                 Purpose::Copy => ctx.copy_text(shell::plain(&path).to_string_lossy().into_owned()),
+                Purpose::Open => self.launch(ctx, shell::plain(&path).into_os_string()),
                 // Nothing helpful could be said if Explorer itself does not start.
                 Purpose::Show => drop(shell::show_in_explorer(&path)),
             }
@@ -390,6 +432,142 @@ impl Analysis {
         self.selected = row.node.filter(|_| row.dir != row.node);
     }
 
+    /// Asks for details whenever something else is selected.
+    fn update_detail(&mut self) {
+        let opened = self.animation.scene().map(|s| s.focus);
+        let node = self.selected.or(self.pending).or(opened);
+        if let Some(node) = node.filter(|&n| Some(n) != self.asked_detail) {
+            self.asked_detail = Some(node);
+            self.detail = None;
+            self.worker.detail(node);
+        }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, action: Action, now: f64) {
+        let Some(detail) = self.detail.clone() else {
+            return;
+        };
+        let ask = |about| {
+            Some(Dialog {
+                about,
+                detail: detail.clone(),
+                incomplete: self
+                    .info
+                    .as_ref()
+                    .is_some_and(|i| i.state == State::Stopped),
+                understood: false,
+            })
+        };
+        match action {
+            Action::Open if !detail.is_dir && is_program(&detail.name) => {
+                self.dialog = ask(About::Run);
+            }
+            Action::Open => self.launch(ctx, shell::plain(&detail.path).into_os_string()),
+            Action::Show => drop(shell::show_in_explorer(&detail.path)),
+            Action::Recycle if self.settings.confirm_recycling || detail.risk.is_some() => {
+                self.dialog = ask(About::Recycle);
+            }
+            Action::Recycle => self.delete(ctx, detail, false),
+            Action::Delete => self.dialog = ask(About::Delete),
+            Action::Ask => {
+                let path = shell::plain(&detail.path);
+                let prompt = ask::prompt(
+                    self.settings.prompt(),
+                    &path.to_string_lossy(),
+                    detail.bytes,
+                );
+                let has_app = winanalyzer_core::opens_links("claude");
+                let question = ask::question(self.settings.assistant, &prompt, has_app);
+                if let Some(text) = question.copy {
+                    ctx.copy_text(text);
+                    self.message = Some((text::question_copied(), now + 8.0));
+                }
+                self.launch(ctx, question.link.into());
+            }
+        }
+    }
+
+    /// Opens something outside of the app. Programs can take a while to react.
+    fn launch(&self, ctx: &egui::Context, target: OsString) {
+        let (sender, ctx) = (self.messages.0.clone(), ctx.clone());
+        thread::spawn(move || {
+            if !winanalyzer_core::open(&target) {
+                let _ = sender.send(text::cannot_open());
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn delete(&mut self, ctx: &egui::Context, detail: Detail, permanently: bool) {
+        if Obstacle::find(&detail, self.scanning(), self.deleting.is_some()).is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let (window, ctx, target) = (self.window, ctx.clone(), detail.clone());
+        thread::spawn(move || {
+            let outcome = if is_unchanged(&target) {
+                Outcome::Tried(winanalyzer_core::delete(&target.path, permanently, window))
+            } else {
+                Outcome::Changed
+            };
+            let _ = sender.send(outcome);
+            ctx.request_repaint();
+        });
+        self.deleting = Some((detail, permanently, receiver));
+    }
+
+    /// Reports what became of a deletion and takes what is gone out of the picture.
+    fn finish_deleting(&mut self, now: f64) {
+        let Some((_, _, receiver)) = &self.deleting else {
+            return;
+        };
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Outcome::Tried(Deletion::Incomplete),
+        };
+        let (detail, permanently, _) = self.deleting.take().expect("checked above");
+        let message = match outcome {
+            Outcome::Tried(Deletion::Done) => {
+                let focus = self.pending.or(self.animation.scene().map(|s| s.focus));
+                if focus == Some(detail.node)
+                    && let Some(parent) = detail.parent
+                {
+                    self.open(parent, true);
+                }
+                if self.selected == Some(detail.node) {
+                    self.selected = None;
+                }
+                self.worker.remove(detail.node);
+                self.asked_detail = None;
+                if permanently {
+                    text::is_deleted()
+                } else {
+                    text::is_recycled()
+                }
+            }
+            Outcome::Tried(Deletion::Incomplete) => text::not_deleted(),
+            Outcome::Tried(Deletion::Refused) => text::obstacle(Obstacle::Protected),
+            Outcome::Changed => text::has_changed(),
+        };
+        self.message = Some((message, now + 10.0));
+    }
+
+    fn show_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        match dialog.show(ctx) {
+            None => self.dialog = Some(dialog),
+            Some(false) => {}
+            Some(true) => match dialog.about {
+                About::Run => self.launch(ctx, shell::plain(&dialog.detail.path).into_os_string()),
+                About::Recycle => self.delete(ctx, dialog.detail, false),
+                About::Delete => self.delete(ctx, dialog.detail, true),
+            },
+        }
+    }
+
     fn toggle_highlight(&mut self, t: FileType) {
         self.highlight = (self.highlight != Some(t)).then_some(t);
     }
@@ -422,6 +600,9 @@ impl Analysis {
         self.geometry = None;
         self.staging = None;
         self.waiting = None;
+        self.detail = None;
+        self.asked_detail = None;
+        self.dialog = None;
         self.hover = None;
         self.selected = None;
         self.set_search(String::new());
@@ -647,6 +828,59 @@ impl Analysis {
         }
         node_menu(&response, self.menu_node, &self.worker);
         self.mark_selected(ui, rect, now);
+        self.settings_button(ui, rect);
+        self.message(ui, rect, now);
+    }
+
+    fn settings_button(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let place = Rect::from_min_max(
+            pos2(rect.max.x - 220.0, rect.min.y + 12.0),
+            pos2(rect.max.x - MARGIN, rect.min.y + 44.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.spacing_mut().button_padding = vec2(13.0, 7.0);
+                if ui.add(outlined(text::settings())).clicked() {
+                    self.next = Next::Settings;
+                }
+            });
+        });
+    }
+
+    /// Tells what happened, above the buttons at the bottom.
+    fn message(&mut self, ui: &egui::Ui, rect: Rect, now: f64) {
+        let message = if self.deleting.is_some() {
+            text::deleting()
+        } else {
+            match self.message {
+                Some((message, until)) if now < until => {
+                    let left = std::time::Duration::from_secs_f64(until - now);
+                    ui.ctx().request_repaint_after(left);
+                    message
+                }
+                _ => {
+                    self.message = None;
+                    return;
+                }
+            }
+        };
+        let galley = ui.painter().layout(
+            message.to_owned(),
+            FontId::proportional(15.0),
+            Color32::WHITE,
+            rect.width() - 2.0 * MARGIN - 24.0,
+        );
+        let size = galley.size() + vec2(24.0, 16.0);
+        let min = pos2(rect.min.x + MARGIN, rect.max.y - 70.0 - size.y);
+        ui.painter().rect(
+            Rect::from_min_size(min, size),
+            4.0,
+            Color32::BLACK,
+            Stroke::new(1.0, LINE),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(min + vec2(12.0, 8.0), galley, Color32::WHITE);
     }
 
     /// Draws a ring around the file that was clicked in a list.
@@ -698,10 +932,18 @@ impl Analysis {
         let (Some(pointer), Some(point)) = (pointer, point) else {
             return;
         };
-        if let Some(dir) = self.subfolder_of(point) {
+        let file = match key {
+            Some(PointKey::File(file)) => Some(file),
+            _ => None,
+        };
+        let subfolder = self.subfolder_of(point);
+        if subfolder.is_some() || file.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if response.clicked() {
-                self.open(dir, true);
+                if let Some(dir) = subfolder {
+                    self.open(dir, true);
+                }
+                self.selected = file;
                 return;
             }
         }
@@ -754,15 +996,15 @@ impl Analysis {
                 Label {
                     text,
                     pos: [center[0], center[1] + half[1], center[2]],
-                    action: dir.map(Action::Open),
+                    action: dir.map(LabelAction::Open),
                     beside: false,
                 }
             })
             .collect();
         wanted.extend(scene.labels.iter().map(|l| {
             let (name, action) = match &l.text {
-                LabelText::Folder(dir, name) => (name.as_str(), Some(Action::Open(*dir))),
-                LabelText::Type(t) => (text::file_type(*t), Some(Action::Highlight(*t))),
+                LabelText::Folder(dir, name) => (name.as_str(), Some(LabelAction::Open(*dir))),
+                LabelText::Type(t) => (text::file_type(*t), Some(LabelAction::Highlight(*t))),
                 LabelText::New => (text::new(), None),
                 LabelText::Old => (text::old(), None),
             };
@@ -813,13 +1055,13 @@ impl Analysis {
                     hovered = true;
                     fill = HOVERED;
                 }
-                if let Action::Open(dir) = action {
+                if let LabelAction::Open(dir) = action {
                     node_menu(&response, dir, &self.worker);
                 }
                 if response.clicked() {
                     match action {
-                        Action::Open(dir) => self.open(dir, true),
-                        Action::Highlight(t) => self.toggle_highlight(t),
+                        LabelAction::Open(dir) => self.open(dir, true),
+                        LabelAction::Highlight(t) => self.toggle_highlight(t),
                     }
                 }
             }
@@ -834,13 +1076,17 @@ impl Analysis {
         let Some(info) = self.info.clone() else {
             return;
         };
-        let area = rect.shrink2(vec2(MARGIN, 14.0));
+        let mut area = rect.shrink2(vec2(MARGIN, 14.0));
+        // The button for the settings is on the right.
+        area.max.x -= 150.0;
         let mut open = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                self.leaving |= link(ui, text::drives()).clicked();
+                if link(ui, text::drives()).clicked() {
+                    self.next = Next::Leave;
+                }
                 for (dir, name) in &info.crumbs {
                     ui.label("›");
                     let place = link(ui, name).rect;
@@ -949,11 +1195,19 @@ impl Analysis {
 
         ui.add_space(16.0);
         ui.label(egui::RichText::new(text::file_types()).size(17.0));
-        for t in FileType::ALL {
-            if type_row(ui, t, self.highlight == Some(t)).clicked() {
-                self.toggle_highlight(t);
-            }
-        }
+        egui::Grid::new("types")
+            .num_columns(2)
+            .spacing(vec2(4.0, 2.0))
+            .show(ui, |ui| {
+                for (i, t) in FileType::ALL.into_iter().enumerate() {
+                    if type_row(ui, t, self.highlight == Some(t)).clicked() {
+                        self.toggle_highlight(t);
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
     }
 
     fn search_field(&mut self, ui: &mut egui::Ui) {
@@ -995,14 +1249,20 @@ impl Analysis {
         clicked
     }
 
-    /// Returns whether the user wants to go back to the start page.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Windows puts its own dialogs on top of `window`, 0 for none.
+    pub fn show(&mut self, ui: &mut egui::Ui, window: isize) -> Next {
+        self.window = window;
         let now = self.started.elapsed().as_secs_f64();
         // After a pause without frames, continue smoothly instead of jumping.
         let frame_time = now - self.last_frame;
         let step = frame_time.min(0.05);
         self.last_frame = now;
         self.receive(ui.ctx(), now);
+        self.finish_deleting(now);
+        self.update_detail();
+        if let Ok(message) = self.messages.1.try_recv() {
+            self.message = Some((message, now + 8.0));
+        }
         let turning = if self.animate {
             self.camera.advance(step)
         } else {
@@ -1011,16 +1271,35 @@ impl Analysis {
         };
 
         egui::Panel::right("side")
-            .exact_size(292.0)
+            .exact_size(320.0)
             .resizable(false)
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(16.0))
             .show(ui, |ui| {
+                let mut action = None;
+                egui::Panel::bottom("actions")
+                    .exact_size(186.0)
+                    .resizable(false)
+                    .frame(egui::Frame::new().inner_margin(egui::Margin {
+                        top: 12,
+                        ..Default::default()
+                    }))
+                    .show(ui, |ui| {
+                        let obstacle = self.detail.as_ref().and_then(|d| {
+                            Obstacle::find(d, self.scanning(), self.deleting.is_some())
+                        });
+                        let assistant = self.settings.assistant;
+                        action = actions::panel(ui, self.detail.as_ref(), obstacle, assistant);
+                    });
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+                if let Some(action) = action {
+                    self.act(ui.ctx(), action, now);
+                }
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ui, |ui| self.canvas(ui, now));
-        self.menu_was_open = egui::Popup::is_any_open(ui.ctx());
+        self.menu_was_open = egui::Popup::is_any_open(ui.ctx()) || self.dialog.is_some();
+        self.show_dialog(ui.ctx());
         self.search_had_focus = self.search_has_focus;
 
         // Only after a frame that asked for the next one does the time in between say something
@@ -1035,7 +1314,12 @@ impl Analysis {
         if self.was_moving {
             ui.ctx().request_repaint();
         }
-        self.leaving
+        std::mem::replace(&mut self.next, Next::Stay)
+    }
+
+    /// Whether Esc and the like belong to something in front of the scene.
+    pub fn block_keys(&mut self) {
+        self.menu_was_open = true;
     }
 }
 
@@ -1068,6 +1352,31 @@ fn stage(plan: &Plan, current: &Animation, device: Option<&Device>, now: f64) ->
     }
 }
 
+/// What the window should do next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Stay,
+    /// Back to the start page.
+    Leave,
+    Settings,
+}
+
+/// What became of a deletion.
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    Tried(Deletion),
+    /// Something else is at the path now.
+    Changed,
+}
+
+/// Whether there still is what the scan found. If it is gone, that is fine as well.
+fn is_unchanged(detail: &Detail) -> bool {
+    detail.path.symlink_metadata().map_or(true, |meta| {
+        let is_link = meta.is_symlink();
+        meta.is_dir() == detail.is_dir && (is_link || meta.is_dir() || meta.len() == detail.logical)
+    })
+}
+
 fn start_worker(ctx: &egui::Context, root: &std::path::Path, how: Arrangement) -> Worker {
     let ctx = ctx.clone();
     Worker::start(root.to_owned(), how, move || ctx.request_repaint())
@@ -1076,27 +1385,23 @@ fn start_worker(ctx: &egui::Context, root: &std::path::Path, how: Arrangement) -
 struct Label {
     text: String,
     pos: [f64; 3],
-    action: Option<Action>,
+    action: Option<LabelAction>,
     /// Next to the position instead of on top of it.
     beside: bool,
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+enum LabelAction {
     Open(NodeId),
     Highlight(FileType),
 }
 
 /// Tells labels apart, for egui.
-fn label_id(action: &Action) -> (Option<NodeId>, Option<u32>) {
+fn label_id(action: &LabelAction) -> (Option<NodeId>, Option<u32>) {
     match action {
-        Action::Open(dir) => (Some(*dir), None),
-        Action::Highlight(t) => (None, Some(*t as u32)),
+        LabelAction::Open(dir) => (Some(*dir), None),
+        LabelAction::Highlight(t) => (None, Some(*t as u32)),
     }
-}
-
-fn choice(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    ui.add(outlined(label).fill(if active { ACTIVE } else { Color32::BLACK }))
 }
 
 fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -1108,6 +1413,7 @@ fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
 fn node_menu(response: &egui::Response, node: NodeId, worker: &Worker) {
     response.context_menu(|ui| {
         for (label, purpose) in [
+            (text::open(), Purpose::Open),
             (text::show_in_explorer(), Purpose::Show),
             (text::copy_path(), Purpose::Copy),
         ] {
@@ -1168,7 +1474,7 @@ fn list_row(
 }
 
 fn type_row(ui: &mut egui::Ui, t: FileType, active: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 23.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(141.0, 23.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if active || response.hovered() {
         let fill = if active { ACTIVE } else { HOVERED };
@@ -1176,12 +1482,12 @@ fn type_row(ui: &mut egui::Ui, t: FileType, active: bool) -> egui::Response {
     }
     let left = rect.left_center();
     ui.painter()
-        .circle_filled(left + vec2(13.0, 0.0), 5.5, type_color(t));
+        .circle_filled(left + vec2(11.0, 0.0), 5.5, type_color(t));
     ui.painter().text(
-        left + vec2(26.0, 0.0),
+        left + vec2(23.0, 0.0),
         Align2::LEFT_CENTER,
         text::file_type(t),
-        FontId::proportional(15.0),
+        FontId::proportional(13.0),
         Color32::WHITE,
     );
     response
@@ -1219,6 +1525,7 @@ fn tooltip(ui: &egui::Ui, canvas: Rect, pointer: Pos2, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quality;
     use std::fs;
     use std::time::Duration;
 
@@ -1228,7 +1535,7 @@ mod tests {
         ctx: egui::Context,
         pointer: Pos2,
         copied: Option<String>,
-        _folder: tempfile::TempDir,
+        folder: tempfile::TempDir,
     }
 
     impl Harness {
@@ -1246,14 +1553,14 @@ mod tests {
 
         fn with_folder(folder: tempfile::TempDir, path: &std::path::Path) -> Harness {
             let ctx = egui::Context::default();
-            let mut app = Analysis::new(&ctx, None, path.to_owned());
+            let mut app = Analysis::new(&ctx, None, path.to_owned(), &Settings::default());
             app.animate = false;
             let mut harness = Harness {
                 app,
                 ctx,
                 pointer: pos2(1.0, 1.0),
                 copied: None,
-                _folder: folder,
+                folder,
             };
             harness.until(|app| !app.scanning() && app.is_settled());
             harness.frame(vec![]);
@@ -1268,7 +1575,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = self.ctx.run_ui(input, |ui| {
-                self.app.show(ui);
+                self.app.show(ui, 0);
             });
             for command in &output.platform_output.commands {
                 if let egui::OutputCommand::CopyText(text) = command {
@@ -1320,6 +1627,10 @@ mod tests {
             let plan = self.app.plan(scene, !self.app.scanning());
             let staged = stage(&plan, &self.app.animation, None, now);
             self.app.show_staged(&plan, staged);
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self.folder.path()
         }
 
         fn right_click(&mut self, at: Pos2) {
@@ -1484,6 +1795,119 @@ mod tests {
         h.frame(vec![]);
         h.escape();
         h.until_opened(&top);
+    }
+
+    /// Selects a line of the list and waits until its details are known.
+    fn select(h: &mut Harness, name: &str) -> Detail {
+        let rows = h.app.info.clone().unwrap().rows;
+        let row = rows.iter().find(|r| r.name == name).unwrap().clone();
+        h.app.open_row(&row);
+        h.until(|app| app.pending.is_none() && app.detail.as_ref().is_some_and(|d| d.name == name));
+        h.app.detail.clone().unwrap()
+    }
+
+    #[test]
+    fn deleting_needs_two_steps_and_updates_the_picture() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        let files = h.app.info.as_ref().unwrap().files;
+        let detail = select(&mut h, "small");
+        assert_eq!(detail.files, 2);
+        let ctx = h.ctx.clone();
+        h.app.act(&ctx, Action::Delete, 0.0);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        // Esc closes the question and nothing else.
+        h.escape();
+        h.frame(vec![]);
+        assert!(h.app.dialog.is_none() && detail.path.exists());
+        assert_eq!(h.opened(), "small");
+
+        h.app.act(&ctx, Action::Delete, 0.0);
+        let dialog = h.app.dialog.take().unwrap();
+        assert!(!dialog.understood && dialog.detail.path == detail.path);
+        // Another selection in the meantime does not change what is deleted.
+        h.app.open(Tree::ROOT, true);
+        h.app.delete(&ctx, dialog.detail, true);
+        assert!(h.app.deleting.is_some());
+        h.until(|app| app.deleting.is_none());
+        assert!(!detail.path.exists());
+        h.until(|app| app.info.as_ref().unwrap().files == files - 2);
+        assert_eq!(h.opened(), top);
+        assert!(
+            h.app
+                .info
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .all(|r| r.name != "small")
+        );
+        assert!(h.path().join("big").join("own.zip").exists());
+    }
+
+    #[test]
+    fn deleting_the_opened_folder_goes_up() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        let detail = select(&mut h, "small");
+        let ctx = h.ctx.clone();
+        h.app.delete(&ctx, detail, true);
+        h.until(|app| app.deleting.is_none() && app.pending.is_none());
+        h.until_opened(&top);
+    }
+
+    #[test]
+    fn changed_files_are_not_deleted() {
+        let mut h = Harness::new();
+        select(&mut h, "small");
+        let point = h.app.animation.scene().unwrap().points.iter();
+        let file = point.filter_map(|p| match p.key {
+            PointKey::File(f) if p.file_type == FileType::Archive && !p.dimmed => Some(f),
+            _ => None,
+        });
+        h.app.selected = file.max();
+        h.until(|app| app.detail.as_ref().is_some_and(|d| d.name == "own.zip"));
+        let detail = h.app.detail.clone().unwrap();
+        fs::write(&detail.path, "something new").unwrap();
+        let ctx = h.ctx.clone();
+        h.app.delete(&ctx, detail.clone(), true);
+        h.until(|app| app.deleting.is_none());
+        assert_eq!(h.app.message.unwrap().0, text::has_changed());
+        assert!(detail.path.exists());
+    }
+
+    #[test]
+    fn root_and_protected_folders_cannot_be_deleted() {
+        let mut h = Harness::new();
+        h.until(|app| app.detail.is_some());
+        let root = h.app.detail.clone().unwrap();
+        assert!(root.is_root);
+        let ctx = h.ctx.clone();
+        let mut protected = select(&mut h, "small");
+        protected.risk = Some(winanalyzer_core::Risk::Protected);
+        let mut during_scan = protected.clone();
+        during_scan.risk = None;
+        for detail in [root, protected] {
+            h.app.delete(&ctx, detail, true);
+            assert!(h.app.deleting.is_none());
+        }
+        h.app.info.as_mut().unwrap().state = State::Scanning;
+        h.app.delete(&ctx, during_scan, true);
+        assert!(h.app.deleting.is_none());
+        assert!(h.path().join("small").exists());
+    }
+
+    #[test]
+    fn programs_ask_before_they_run() {
+        let mut h = Harness::new();
+        let mut detail = select(&mut h, "small");
+        detail.is_dir = false;
+        detail.name = "setup.exe".to_owned();
+        h.app.detail = Some(detail);
+        let ctx = h.ctx.clone();
+        h.app.act(&ctx, Action::Open, 0.0);
+        assert_eq!(h.app.dialog.as_ref().unwrap().about, About::Run);
     }
 
     #[test]
@@ -1656,7 +2080,7 @@ mod tests {
         for flat in [false, true] {
             let windows = std::path::Path::new(r"C:\Windows");
             let ctx = egui::Context::default();
-            let mut app = Analysis::new(&ctx, None, windows.to_owned());
+            let mut app = Analysis::new(&ctx, None, windows.to_owned(), &Settings::default());
             app.animate = false;
             app.arrange(View::Tree, flat);
             let mut h = Harness {
@@ -1664,7 +2088,7 @@ mod tests {
                 ctx,
                 pointer: pos2(1.0, 1.0),
                 copied: None,
-                _folder: tempfile::tempdir().unwrap(),
+                folder: tempfile::tempdir().unwrap(),
             };
             h.until(|app| {
                 let grown = |s: &Arc<Scene>| s.view == View::Tree && s.points.len() > 2000;

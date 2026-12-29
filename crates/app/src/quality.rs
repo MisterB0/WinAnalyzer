@@ -2,7 +2,7 @@
 
 /// What the point budget starts with.
 pub const FULL: usize = 100_000;
-const LEAST: usize = 20_000;
+pub const LEAST: usize = 20_000;
 /// Frames that have to be seen before judging.
 const FRAMES: usize = 40;
 /// More than 28 frames per second are fine.
@@ -12,12 +12,16 @@ const TOO_SLOW: f64 = 0.036;
 pub struct Quality {
     budget: usize,
     frames: Vec<f64>,
+    /// The user has decided.
+    is_fixed: bool,
 }
 
 impl Quality {
-    pub fn new() -> Quality {
+    /// Finds out what the computer can handle, unless the number of points is given.
+    pub fn new(points: Option<usize>) -> Quality {
         Quality {
-            budget: FULL,
+            is_fixed: points.is_some(),
+            budget: points.unwrap_or(FULL),
             frames: Vec::with_capacity(FRAMES),
         }
     }
@@ -30,6 +34,9 @@ impl Quality {
     ///
     /// The median decides, so single hiccups do not matter.
     pub fn frame(&mut self, seconds: f64) -> bool {
+        if self.is_fixed {
+            return false;
+        }
         self.frames.push(seconds);
         if self.frames.len() < FRAMES {
             return false;
@@ -55,14 +62,14 @@ mod tests {
 
     #[test]
     fn fast_computers_keep_everything() {
-        let mut q = Quality::new();
+        let mut q = Quality::new(None);
         assert_eq!(run(&mut q, 1000, 1.0 / 30.0), 0);
         assert_eq!(q.budget(), FULL);
     }
 
     #[test]
     fn slow_computers_get_fewer_points_step_by_step() {
-        let mut q = Quality::new();
+        let mut q = Quality::new(None);
         assert_eq!(run(&mut q, 40, 0.05), 1);
         assert_eq!(q.budget(), 60_000);
         assert_eq!(run(&mut q, 1000, 0.05), 3);
@@ -71,9 +78,16 @@ mod tests {
 
     #[test]
     fn hiccups_do_not_count() {
-        let mut q = Quality::new();
+        let mut q = Quality::new(None);
         for i in 0..1000 {
             assert!(!q.frame(if i % 4 == 0 { 0.5 } else { 0.016 }));
         }
+    }
+
+    #[test]
+    fn fixed_numbers_stay() {
+        let mut q = Quality::new(Some(50_000));
+        assert_eq!(run(&mut q, 1000, 0.5), 0);
+        assert_eq!(q.budget(), 50_000);
     }
 }

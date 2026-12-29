@@ -7,8 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winanalyzer_core::{
-    EntryKind, FileType, NodeId, PointKey, ScanOptions, ScanStats, Scene, Tree, View, ViewOptions,
-    layout_boxes, layout_cloud, layout_tree, normalize_root, scan, search, volume_used,
+    EntryKind, FileType, Guard, NodeId, PointKey, Risk, ScanOptions, ScanStats, Scene, Tree, View,
+    ViewOptions, layout_boxes, layout_cloud, layout_tree, normalize_root, scan, search,
+    volume_used,
 };
 
 use crate::text;
@@ -53,6 +54,25 @@ pub struct Info {
     pub notes: Vec<String>,
 }
 
+/// Everything about the selected file or folder.
+#[derive(Clone, Debug)]
+pub struct Detail {
+    pub node: NodeId,
+    pub parent: Option<NodeId>,
+    pub is_root: bool,
+    pub name: String,
+    /// As it is on disk, with the `\\?\` prefix.
+    pub path: PathBuf,
+    /// Not true for links to folders.
+    pub is_dir: bool,
+    /// Occupied on disk.
+    pub bytes: u64,
+    /// File size. Tells whether it is still the same file.
+    pub logical: u64,
+    pub files: u64,
+    pub risk: Option<Risk>,
+}
+
 /// Answer to [`Worker::search`].
 #[derive(Clone, Debug)]
 pub struct Found {
@@ -66,6 +86,7 @@ pub struct Found {
 /// What to do with a path once it is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
+    Open,
     Show,
     Copy,
 }
@@ -84,6 +105,7 @@ pub struct Update {
     pub info: Option<Info>,
     pub hover: Option<Hover>,
     pub found: Option<Found>,
+    pub detail: Option<Detail>,
     pub paths: Vec<(Purpose, PathBuf)>,
 }
 
@@ -106,6 +128,12 @@ struct Request {
     search: String,
     /// The text was not looked for yet.
     search_is_new: bool,
+    /// Kept up to date during a scan.
+    detail: Option<NodeId>,
+    /// Deleted since the last answer.
+    removed: Vec<NodeId>,
+    /// The language has changed.
+    refresh: bool,
     quit: bool,
 }
 
@@ -137,6 +165,9 @@ impl Worker {
                 paths: Vec::new(),
                 search: String::new(),
                 search_is_new: false,
+                detail: None,
+                removed: Vec::new(),
+                refresh: false,
                 quit: false,
             }),
             changed: Condvar::new(),
@@ -170,6 +201,24 @@ impl Worker {
     /// Asks for the location of a file or folder.
     pub fn path(&self, purpose: Purpose, node: NodeId) {
         lock(&self.shared.request).paths.push((purpose, node));
+        self.shared.changed.notify_one();
+    }
+
+    /// Asks for everything about a file or folder.
+    pub fn detail(&self, node: NodeId) {
+        lock(&self.shared.request).detail = Some(node);
+        self.shared.changed.notify_one();
+    }
+
+    /// Takes something out of the tree that was deleted. Only after the scan.
+    pub fn remove(&self, node: NodeId) {
+        lock(&self.shared.request).removed.push(node);
+        self.shared.changed.notify_one();
+    }
+
+    /// Writes all texts anew.
+    pub fn refresh(&self) {
+        lock(&self.shared.request).refresh = true;
         self.shared.changed.notify_one();
     }
 
@@ -221,7 +270,7 @@ fn run(root: &Path, shared: &Shared) {
             Some(publisher.publish(tree, stats, State::Scanning))
         },
     );
-    let result = match result {
+    let mut result = match result {
         Ok(result) => result,
         Err(error) => {
             lock(&shared.update).info = Some(Info {
@@ -245,8 +294,24 @@ fn run(root: &Path, shared: &Shared) {
     };
     publisher.scan_ended();
     loop {
-        if lock(&shared.request).quit {
-            return;
+        let removed = {
+            let mut request = lock(&shared.request);
+            if request.quit {
+                return;
+            }
+            std::mem::take(&mut request.removed)
+        };
+        if !removed.is_empty() {
+            for node in removed {
+                result.tree.remove(node);
+            }
+            // The window goes to the folder around it, but might not have done so yet.
+            let mut request = lock(&shared.request);
+            while result.tree.is_removed(request.focus) {
+                request.focus = result.tree.parent(request.focus).unwrap_or(Tree::ROOT);
+            }
+            drop(request);
+            publisher.tree_changed();
         }
         publisher.publish(&result.tree, &result.stats, state.clone());
         let request = lock(&shared.request);
@@ -254,6 +319,9 @@ fn run(root: &Path, shared: &Shared) {
         let answered = request.focus == publisher.focus
             && Some(request.arrangement) == publisher.arrangement
             && !request.search_is_new
+            && !request.refresh
+            && request.removed.is_empty()
+            && request.detail == publisher.detail
             && request.paths.is_empty()
             && request.hover.is_none();
         if !request.quit && answered {
@@ -270,8 +338,11 @@ fn run(root: &Path, shared: &Shared) {
 /// Remembers what the window already knows, to send only what is due.
 struct Publisher<'a> {
     shared: &'a Shared,
-    /// Bytes in use on the drive, if a whole drive is scanned.
+    /// The drive, if a whole one is scanned, and the bytes in use on it.
+    drive: Option<PathBuf>,
     volume_used: Option<u64>,
+    guard: Guard,
+    detail: Option<NodeId>,
     focus: NodeId,
     arrangement: Option<Arrangement>,
     last_search: Option<Instant>,
@@ -281,13 +352,15 @@ struct Publisher<'a> {
 
 impl<'a> Publisher<'a> {
     fn new(shared: &'a Shared, root: &Path) -> Self {
-        let volume_used = normalize_root(root)
+        let drive = normalize_root(root)
             .ok()
-            .filter(|full| full.parent().is_none())
-            .and_then(|full| volume_used(&full).ok());
+            .filter(|full| full.parent().is_none());
         Publisher {
             shared,
-            volume_used,
+            volume_used: drive.as_deref().and_then(|d| volume_used(d).ok()),
+            drive,
+            guard: Guard::new(),
+            detail: None,
             focus: Tree::ROOT,
             arrangement: None,
             last_search: None,
@@ -302,9 +375,15 @@ impl<'a> Publisher<'a> {
         self.last_info = None;
     }
 
+    fn tree_changed(&mut self) {
+        self.volume_used = self.drive.as_deref().and_then(|d| volume_used(d).ok());
+        self.detail = None;
+        self.scan_ended();
+    }
+
     /// Returns the folder the window wants to see.
     fn publish(&mut self, tree: &Tree, stats: &ScanStats, state: State) -> NodeId {
-        let (focus, arrangement, hover, paths, search, search_is_new) = {
+        let (focus, arrangement, hover, paths, search, search_is_new, detail, refresh) = {
             let mut request = lock(&self.shared.request);
             (
                 request.focus,
@@ -313,6 +392,8 @@ impl<'a> Publisher<'a> {
                 std::mem::take(&mut request.paths),
                 request.search.clone(),
                 std::mem::take(&mut request.search_is_new),
+                request.detail,
+                std::mem::take(&mut request.refresh),
             )
         };
         let scanning = state == State::Scanning;
@@ -323,7 +404,14 @@ impl<'a> Publisher<'a> {
         };
 
         let mut update = Update::default();
-        if due(self.last_info, INFO_INTERVAL) {
+        let info_is_due = refresh || due(self.last_info, INFO_INTERVAL);
+        if detail != self.detail || info_is_due {
+            update.detail = detail
+                .filter(|&node| !tree.is_removed(node))
+                .map(|node| self.detail(tree, node));
+            self.detail = detail;
+        }
+        if info_is_due {
             update.info = Some(self.info(tree, stats, focus, state));
             self.last_info = Some(Instant::now());
         }
@@ -371,6 +459,7 @@ impl<'a> Publisher<'a> {
             || update.info.is_some()
             || update.hover.is_some()
             || update.found.is_some()
+            || update.detail.is_some()
             || !update.paths.is_empty();
         if has_news {
             {
@@ -379,11 +468,28 @@ impl<'a> Publisher<'a> {
                 pending.info = update.info.or(pending.info.take());
                 pending.hover = update.hover.or(pending.hover.take());
                 pending.found = update.found.or(pending.found.take());
+                pending.detail = update.detail.or(pending.detail.take());
                 pending.paths.append(&mut update.paths);
             }
             (self.shared.wake)();
         }
         focus
+    }
+
+    fn detail(&self, tree: &Tree, node: NodeId) -> Detail {
+        let path = tree.path(node);
+        Detail {
+            node,
+            parent: tree.parent(node),
+            is_root: node == Tree::ROOT,
+            name: tree.name(node).to_string_lossy().into_owned(),
+            is_dir: tree.kind(node) == EntryKind::Dir,
+            bytes: tree.allocated(node),
+            logical: tree.logical(node),
+            files: tree.totals(node).map_or(0, |t| t.files),
+            risk: self.guard.check(&path),
+            path,
+        }
     }
 
     fn info(&self, tree: &Tree, stats: &ScanStats, focus: NodeId, state: State) -> Info {
@@ -546,6 +652,7 @@ mod tests {
             all.info = new.info.or(all.info);
             all.hover = new.hover.or(all.hover);
             all.found = new.found.or(all.found);
+            all.detail = new.detail.or(all.detail);
             if done(&all) {
                 return all;
             }
@@ -643,6 +750,40 @@ mod tests {
             let few = |u: &Update| u.scene.as_ref().is_some_and(|s| s.points.len() <= 50);
             wait(&worker, few);
         }
+    }
+
+    #[test]
+    fn removed_files_disappear_everywhere() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub").join("film.mp4"), vec![0; 50_000]).unwrap();
+        fs::write(tmp.path().join("a.zip"), vec![0; 9_000]).unwrap();
+        let worker = start(tmp.path());
+        let first = wait(&worker, |u| {
+            state(u) == Some(&State::Done) && u.scene.is_some()
+        });
+        let sub = first.info.unwrap().rows[0].dir.unwrap();
+        worker.detail(sub);
+        let detail = wait(&worker, |u| u.detail.is_some()).detail.unwrap();
+        assert_eq!(
+            (detail.name.as_str(), detail.files, detail.is_dir),
+            ("sub", 1, true)
+        );
+        assert!(detail.path.ends_with("sub") && detail.risk.is_none());
+
+        // The folder itself is open while it is removed.
+        worker.open(sub);
+        wait(&worker, |u| {
+            u.scene.as_ref().is_some_and(|s| s.focus == sub)
+        });
+        worker.remove(sub);
+        let after = wait(&worker, |u| {
+            u.scene.as_ref().is_some_and(|s| s.focus == Tree::ROOT) && u.info.is_some()
+        });
+        let info = after.info.unwrap();
+        assert_eq!((info.files, info.rows.len()), (1, 1));
+        worker.search("film");
+        assert_eq!(wait(&worker, |u| u.found.is_some()).found.unwrap().total, 0);
     }
 
     #[test]
