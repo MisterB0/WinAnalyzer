@@ -54,6 +54,19 @@ const TOP: [&str; 17] = [
 /// Within `ProgramData`, needed by Windows or to repair and uninstall programs.
 const PROGRAM_DATA: [&str; 2] = ["microsoft", "package cache"];
 
+/// Within any user profile, also of other accounts.
+const PERSONAL: [&str; 9] = [
+    "desktop",
+    "documents",
+    "downloads",
+    "music",
+    "pictures",
+    "videos",
+    "saved games",
+    "onedrive",
+    "contacts",
+];
+
 /// Within `AppData\*\Microsoft`: passwords, keys, certificates and the state of the desktop.
 const ACCOUNT_DATA: [&str; 6] = [
     "windows",
@@ -147,6 +160,7 @@ impl Guard {
             // data of all programs.
             return path.len() == 3
                 || inside(3).starts_with("ntuser")
+                || (path.len() == 4 && PERSONAL.contains(&inside(3)))
                 || (inside(3) == "appdata"
                     && (path.len() <= 5
                         || (inside(5) == "microsoft"
@@ -271,6 +285,8 @@ mod tests {
             r"C:\Users\other",
             r"C:\Users\Default",
             r"C:\Users\Public",
+            r"C:\Users\other\Documents",
+            r"C:\Users\other\Desktop",
             r"C:\Users\kim\NTUSER.DAT",
             r"C:\Users\kim\AppData",
             r"C:\Users\kim\AppData\Local",

@@ -136,24 +136,28 @@ pub fn add_fonts<'a>(ctx: &egui::Context, texts: impl Iterator<Item = &'a str>) 
                 .any(|&(first, last)| (first..=last).contains(&c));
         }
     }
+    // Each font is looked for only once, also if it does not exist.
+    let known = egui::Id::unique("more fonts");
+    let tried = ctx.data(|d| {
+        d.get_temp::<[bool; MORE_FONTS.len()]>(known)
+            .unwrap_or_default()
+    });
+    for (needed, tried) in needed.iter_mut().zip(tried) {
+        *needed &= !tried;
+    }
     if needed == [false; MORE_FONTS.len()] {
         return;
     }
+    let tried: [bool; MORE_FONTS.len()] = std::array::from_fn(|i| tried[i] || needed[i]);
+    ctx.data_mut(|d| d.insert_temp(known, tried));
     let mut fonts = ctx.fonts(|f| f.definitions().clone());
     let mut changed = false;
     for ((names, _), _) in MORE_FONTS.iter().zip(needed).filter(|(_, needed)| *needed) {
         let key = names[0];
-        if fonts.font_data.contains_key(key) {
+        let read = |name: &&str| std::fs::read(fonts_folder().join(name)).ok();
+        let Some(data) = names.iter().find_map(read) else {
             continue;
-        }
-        let found = names
-            .iter()
-            .find_map(|n| std::fs::read(fonts_folder().join(n)).ok());
-        // Remember a font that does not exist, so as not to look for it in every frame.
-        let data = found.unwrap_or_default();
-        if data.is_empty() {
-            continue;
-        }
+        };
         fonts
             .font_data
             .insert(key.into(), Arc::new(egui::FontData::from_owned(data)));
@@ -172,8 +176,12 @@ pub fn add_fonts<'a>(ctx: &egui::Context, texts: impl Iterator<Item = &'a str>) 
 pub fn revealed(ctx: &egui::Context, text: &str) -> String {
     let font = egui::FontId::proportional(15.0);
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let is_hidden = c.is_control()
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        // A space at the end of a name is easily overlooked.
+        let ends_name = c == ' ' && matches!(chars.peek(), None | Some('\\' | ' '));
+        let is_hidden = ends_name
+            || c.is_control()
             || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
             || (c.is_whitespace() && c != ' ');
         if is_hidden || !(c.is_ascii() || ctx.fonts_mut(|f| f.has_glyph(&font, c))) {
@@ -208,6 +216,7 @@ mod tests {
         let shown = revealed(&ctx, text);
         assert!(shown.starts_with("a[U+202E]b "), "{shown}");
         assert_eq!(revealed(&ctx, r"C:\Größe é"), r"C:\Größe é");
+        assert_eq!(revealed(&ctx, r"C:\a \b c "), r"C:\a[U+0020]\b c[U+0020]");
         for (font, name) in [
             ("msyh.ttc", "日本"),
             ("malgun.ttf", "한국"),

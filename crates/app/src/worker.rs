@@ -68,6 +68,9 @@ pub struct Detail {
     /// Occupied on disk.
     pub bytes: u64,
     pub files: u64,
+    /// File size, and seconds since 1970.
+    pub logical: u64,
+    pub modified: u32,
     pub risk: Option<Risk>,
 }
 
@@ -485,6 +488,8 @@ impl<'a> Publisher<'a> {
             is_dir: tree.kind(node) == EntryKind::Dir,
             bytes: tree.allocated(node),
             files: tree.totals(node).map_or(0, |t| t.files),
+            logical: tree.logical(node),
+            modified: tree.modified(node),
             risk: self.guard.check(&path),
             path,
         }

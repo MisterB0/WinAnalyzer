@@ -4,6 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::time::UNIX_EPOCH;
 
 use crate::batch::EntryKind;
 use crate::scan::{ScanOptions, scan};
@@ -16,6 +17,8 @@ pub struct Survey {
     pub files: u64,
     /// Bytes occupied on disk, file size for a single file.
     pub bytes: u64,
+    /// Last write time in seconds since 1970, only for a single file.
+    pub modified: Option<u32>,
     /// Folders whose contents remain unknown.
     pub unreadable: u64,
     /// Differs if files were added, removed or renamed. For a single file, also if it was
@@ -36,6 +39,11 @@ pub fn survey(path: &Path) -> Option<Survey> {
             is_dir: false,
             files: is_file.into(),
             bytes: if is_file { meta.file_size() } else { 0 },
+            modified: is_file.then(|| {
+                let time = meta.modified().ok();
+                let time = time.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                time.map_or(0, |t| t.as_secs().try_into().unwrap_or(u32::MAX))
+            }),
             unreadable: 0,
             mark: mark.finish(),
         });
@@ -55,6 +63,7 @@ pub fn survey(path: &Path) -> Option<Survey> {
             is_dir: true,
             files: 0,
             bytes: 0,
+            modified: None,
             unreadable: 1,
             mark: 0,
         });
@@ -72,6 +81,7 @@ pub fn survey(path: &Path) -> Option<Survey> {
         is_dir: true,
         files: totals.files,
         bytes: totals.allocated,
+        modified: None,
         unreadable: result.stats.denied + result.stats.failed,
         mark: names,
     })

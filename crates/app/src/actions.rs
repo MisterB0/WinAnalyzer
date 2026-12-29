@@ -1,5 +1,7 @@
 //! What can be done with the selected file or folder.
 
+use std::time::{Duration, Instant};
+
 use eframe::egui::{self, Color32, vec2};
 use winanalyzer_core::{Risk, Survey};
 
@@ -91,6 +93,9 @@ fn summary(bytes: u64, files: Option<u64>) -> String {
     files.map_or(size.clone(), |n| format!("{size}, {}", text::files(n)))
 }
 
+/// How long a new question does not accept a yes.
+const DELAY: Duration = Duration::from_millis(500);
+
 /// A question that has to be answered before something happens.
 #[derive(Clone, Debug)]
 pub struct Dialog {
@@ -100,6 +105,8 @@ pub struct Dialog {
     /// What is there right now. Not needed to open something.
     pub survey: Option<Survey>,
     pub understood: bool,
+    /// Set when it appears.
+    shown_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,19 +124,24 @@ impl Dialog {
             detail,
             survey,
             understood: false,
+            shown_at: None,
         }
     }
 
-    /// Whether everything can be read and is as the scan has found it.
+    /// Whether everything can be read and seems to be as the scan has found it.
     pub fn is_as_expected(&self) -> bool {
-        self.detail.risk.is_none()
-            && self.survey.as_ref().is_some_and(|s| {
-                let files = if self.detail.is_dir {
-                    self.detail.files
-                } else {
-                    1
-                };
-                s.unreadable == 0 && s.is_dir == self.detail.is_dir && s.files == files
+        let old = &self.detail;
+        old.risk.is_none()
+            && self.survey.as_ref().is_some_and(|new| {
+                new.is_dir == old.is_dir
+                    && new.unreadable == 0
+                    && if new.is_dir {
+                        (new.files, new.bytes) == (old.files, old.bytes)
+                    } else {
+                        // Links have neither size nor time.
+                        new.modified
+                            .is_none_or(|time| (new.bytes, time) == (old.logical, old.modified))
+                    }
             })
     }
 
@@ -191,7 +203,13 @@ impl Dialog {
                 if ui.add(outlined(text::cancel())).clicked() {
                     answer = Some(false);
                 }
-                let allowed = self.about != About::Delete || self.understood;
+                // A click that was meant for what was there before must not confirm anything.
+                let shown_at = *self.shown_at.get_or_insert_with(Instant::now);
+                let settled = shown_at.elapsed() >= DELAY;
+                if !settled {
+                    ui.ctx().request_repaint_after(DELAY);
+                }
+                let allowed = settled && (self.about != About::Delete || self.understood);
                 let button = outlined(confirm).fill(if allowed {
                     style::ACTIVE
                 } else {

@@ -541,7 +541,9 @@ impl Analysis {
 
     /// Second step: ask the user, with the numbers of right now.
     fn finish_checking(&mut self, ctx: &egui::Context, now: f64) {
-        let Some((_, _, receiver)) = &self.checking else {
+        // One question after the other.
+        let Some((_, _, receiver)) = self.checking.as_ref().filter(|_| self.dialog.is_none())
+        else {
             return;
         };
         let survey = match receiver.try_recv() {
@@ -1966,6 +1968,36 @@ mod tests {
         let dialog = h.app.dialog.as_ref().unwrap();
         assert_eq!(dialog.survey.as_ref().unwrap().files, 3);
         assert!(!dialog.is_as_expected());
+    }
+
+    #[test]
+    fn questions_come_one_after_the_other() {
+        let mut h = Harness::new();
+        let detail = select(&mut h, "small");
+        let ctx = h.ctx.clone();
+        h.app.check(&ctx, detail.clone(), About::Recycle, 1e9);
+        h.app.dialog = Some(Dialog::new(About::Run, detail, None));
+        for _ in 0..20 {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.app.dialog.as_ref().unwrap().about, About::Run);
+        h.app.dialog = None;
+        h.until(|app| app.dialog.is_some());
+        assert_eq!(h.app.dialog.as_ref().unwrap().about, About::Recycle);
+    }
+
+    #[test]
+    fn replaced_contents_are_a_surprise() {
+        let mut h = Harness::new();
+        let detail = select(&mut h, "small");
+        let look = |detail: &Detail| {
+            Dialog::new(About::Recycle, detail.clone(), survey(&detail.path)).is_as_expected()
+        };
+        assert!(look(&detail));
+        // The same number of files, but one of them is another one.
+        fs::write(detail.path.join("own.zip"), vec![0; 900_000]).unwrap();
+        assert!(!look(&detail));
     }
 
     #[test]

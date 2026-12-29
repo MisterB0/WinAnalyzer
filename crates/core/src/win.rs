@@ -485,7 +485,13 @@ pub fn open_path(path: &Path) -> bool {
     if !is_dir && path.extension().is_none() {
         return false;
     }
-    shell_path(path).is_some_and(|p| open(&OsString::from_wide(&p)))
+    shell_path(path).is_some_and(|mut p| {
+        // With the backslash, `tool` cannot be mistaken for a `tool.exe` next to it.
+        if is_dir && p.last() != Some(&u16::from(b'\\')) {
+            p.push(b'\\'.into());
+        }
+        open(&OsString::from_wide(&p))
+    })
 }
 
 /// Opens a link with the program that is responsible for it.
@@ -546,9 +552,17 @@ fn shell_path(path: &Path) -> Option<Vec<u16>> {
         // Dots and spaces at the end would be dropped, and another file would be meant. Some
         // names stand for devices.
         const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
-        let is_port = stem.len() >= 4
-            && (stem.starts_with("com") || stem.starts_with("lpt"))
-            && stem.chars().count() == 4;
+        // Like `com1`. There are even ports with superscript numbers.
+        let port = stem
+            .strip_prefix("com")
+            .or_else(|| stem.strip_prefix("lpt"));
+        let is_port = port.is_some_and(|n| {
+            let mut n = n.chars();
+            matches!(
+                (n.next(), n.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        });
         name.ends_with(['.', ' ']) || DEVICES.contains(&stem) || is_port
     });
     let units: Vec<u16> = plain.encode_utf16().collect();
@@ -818,6 +832,28 @@ mod tests {
         fs::create_dir_all(&long).unwrap();
         fs::write(long.join("f"), "x").unwrap();
         assert_eq!(delete(&long, true, 0), Deletion::Done);
+    }
+
+    #[test]
+    fn only_real_device_names_are_special() {
+        for path in [
+            r"C:\x\comp\a.txt",
+            r"C:\x\comm",
+            r"C:\COMP.txt",
+            r"C:\com",
+            r"C:\com12",
+        ] {
+            assert!(shell_path(Path::new(path)).is_some(), "{path}");
+        }
+        for path in [
+            r"C:\com1",
+            r"C:\LPT9.txt",
+            r"C:\nul\a",
+            r"C:\COM¹",
+            r"C:\con.tar.gz",
+        ] {
+            assert!(shell_path(Path::new(path)).is_none(), "{path}");
+        }
     }
 
     #[test]
