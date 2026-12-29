@@ -155,7 +155,8 @@ impl Tree {
     /// Takes a file or folder with all its contents out of the tree and all totals. The root
     /// stays. Only for finished scans: folders that are still being read would come back.
     pub fn remove(&mut self, id: NodeId) {
-        if id == Tree::ROOT || self.is_removed(id) {
+        // An id from another scan must not do any harm.
+        if id == Tree::ROOT || id.index() >= self.parents.len() || self.is_removed(id) {
             return;
         }
         let gone = self.dir(id).map_or_else(

@@ -1,81 +1,108 @@
 //! What should not be deleted, or only after a second thought.
 
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::win::{Known, known_folders};
+
+/// Ordered by how serious it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Risk {
-    /// Windows or the user account would stop working. Never deleted.
-    Protected,
-    /// Part of an installed program, which should be uninstalled instead.
-    Program,
     /// Synchronized, so it would disappear from the cloud and other computers as well.
     Cloud,
+    /// Part of an installed program, which should be uninstalled instead.
+    Program,
+    /// Windows or a user account would suffer. Never deleted.
+    Protected,
 }
 
-/// Places on this computer that need care.
+/// Places on this computer that need care, as lists of names in lower case.
 #[derive(Clone, Debug)]
 pub struct Guard {
-    windows: Option<PathBuf>,
-    programs: Vec<PathBuf>,
-    clouds: Vec<PathBuf>,
+    /// Protected with everything in them. If this is empty, Windows was not found, and nothing
+    /// may be deleted at all.
+    windows: Vec<Names>,
     /// Must stay, but their contents may go.
-    keep: Vec<PathBuf>,
+    keep: Vec<Names>,
+    programs: Vec<Names>,
+    clouds: Vec<Names>,
 }
+
+type Names = Vec<String>;
+
+/// At the top of any drive or share: there might be another Windows installation, or the running
+/// one, reached in an unusual way.
+const TOP: [&str; 17] = [
+    "windows",
+    "users",
+    "documents and settings",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "boot",
+    "efi",
+    "bootmgr",
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+    "$windows.~bt",
+    "$winreagent",
+];
+
+/// Within `ProgramData`, needed by Windows or to repair and uninstall programs.
+const PROGRAM_DATA: [&str; 2] = ["microsoft", "package cache"];
+
+/// Within `AppData\*\Microsoft`: passwords, keys, certificates and the state of the desktop.
+const ACCOUNT_DATA: [&str; 6] = [
+    "windows",
+    "credentials",
+    "crypto",
+    "protect",
+    "systemcertificates",
+    "vault",
+];
 
 impl Guard {
     pub fn new() -> Guard {
-        Guard::from(&|name| std::env::var_os(name))
+        Guard::from(known_folders())
     }
 
-    fn from(variable: &dyn Fn(&str) -> Option<OsString>) -> Guard {
-        let path = |name: &str| {
-            variable(name)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
+    fn from(folders: Vec<(Known, PathBuf)>) -> Guard {
+        let mut guard = Guard {
+            windows: Vec::new(),
+            keep: Vec::new(),
+            programs: Vec::new(),
+            clouds: Vec::new(),
         };
-        let programs: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-            .into_iter()
-            .filter_map(path)
-            .collect();
-        let clouds: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
-            .into_iter()
-            .filter_map(path)
-            .collect();
-        let mut keep = programs.clone();
-        keep.extend(clouds.iter().cloned());
-        keep.extend(
-            ["ProgramData", "PUBLIC", "APPDATA", "LOCALAPPDATA"]
-                .into_iter()
-                .filter_map(path),
-        );
-        if let Some(profile) = path("USERPROFILE") {
-            keep.extend(
-                [
-                    "AppData",
-                    "Desktop",
-                    "Documents",
-                    "Downloads",
-                    "Music",
-                    "Pictures",
-                    "Videos",
-                ]
-                .map(|name| profile.join(name)),
-            );
-            keep.extend(profile.parent().map(Path::to_owned));
-            keep.push(profile);
+        for (known, folder) in folders {
+            // The folder might be reached through a link, or be one. Both ways count.
+            for folder in both_forms(&folder) {
+                let Some(names) = names(&folder).filter(|n| n.len() > 1) else {
+                    continue;
+                };
+                match known {
+                    Known::Windows => guard.windows.push(names),
+                    Known::Programs => {
+                        guard.keep.push(names.clone());
+                        guard.programs.push(names);
+                    }
+                    Known::Cloud => {
+                        guard.keep.push(names.clone());
+                        guard.clouds.push(names);
+                    }
+                    Known::Personal => guard.keep.push(names),
+                }
+            }
         }
-        Guard {
-            windows: path("SystemRoot"),
-            programs,
-            clouds,
-            keep,
-        }
+        guard
     }
 
-    /// Judges a path. Follows links in the folders around it, so that a detour does not help.
+    /// Judges a path both as it is written and with all links around it resolved, so that a
+    /// detour does not help.
     pub fn check(&self, path: &Path) -> Option<Risk> {
-        self.judge(&resolve(path))
+        both_forms(path).iter().map(|p| self.judge(p)).max()?
     }
 
     fn judge(&self, path: &Path) -> Option<Risk> {
@@ -83,40 +110,49 @@ impl Guard {
             // Relative paths and those with ".." do not come from a scan.
             return Some(Risk::Protected);
         };
-        let within = |folder: &PathBuf| {
-            names(folder)
-                .is_some_and(|folder| path.len() > folder.len() && path.starts_with(&folder))
-        };
-        let contains = |other: &PathBuf| names(other).is_some_and(|other| other.starts_with(&path));
+        let within = |folder: &Names| path.len() > folder.len() && path.starts_with(folder);
+        let contains = |other: &Names| other.starts_with(&path);
 
-        // The drive itself, and what Windows keeps next to its own folder.
-        const TOP: [&str; 9] = [
-            "$recycle.bin",
-            "system volume information",
-            "recovery",
-            "boot",
-            "efi",
-            "bootmgr",
-            "pagefile.sys",
-            "hiberfil.sys",
-            "swapfile.sys",
-        ];
-        if path.len() < 2 || (path.len() == 2 && TOP.contains(&path[1].as_str())) {
+        if self.windows.is_empty() || path.len() < 2 || self.is_important_anywhere(&path) {
             return Some(Risk::Protected);
         }
-        if let Some(windows) = &self.windows {
-            let is_temporary = within(&windows.join("Temp"));
-            if contains(windows) || (within(windows) && !is_temporary) {
-                return Some(Risk::Protected);
-            }
-        }
-        if self.keep.iter().any(contains) {
+        let is_windows = |windows: &Names| {
+            contains(windows) || (within(windows) && !is_temporary(&path[windows.len()..]))
+        };
+        if self.windows.iter().any(is_windows) || self.keep.iter().any(contains) {
             return Some(Risk::Protected);
         }
         if self.programs.iter().any(within) {
             return Some(Risk::Program);
         }
         self.clouds.iter().any(within).then_some(Risk::Cloud)
+    }
+
+    /// Rules by name alone, for every drive.
+    fn is_important_anywhere(&self, path: &Names) -> bool {
+        let name = |i: usize| path.get(i).map(String::as_str);
+        let top = name(1).unwrap_or_default();
+        if path.len() == 2 {
+            return TOP.contains(&top);
+        }
+        if top == "windows" {
+            return !is_temporary(&path[2..]);
+        }
+        if top == "programdata" {
+            return PROGRAM_DATA.contains(&path[2].as_str());
+        }
+        if top == "users" || top == "documents and settings" {
+            let inside = |i: usize| name(i).unwrap_or_default();
+            // The profiles themselves, their part of the registry, and the containers for the
+            // data of all programs.
+            return path.len() == 3
+                || inside(3).starts_with("ntuser")
+                || (inside(3) == "appdata"
+                    && (path.len() <= 5
+                        || (inside(5) == "microsoft"
+                            && (path.len() == 6 || ACCOUNT_DATA.contains(&inside(6))))));
+        }
+        false
     }
 }
 
@@ -126,8 +162,23 @@ impl Default for Guard {
     }
 }
 
-/// Resolves links and short names in the folder around `path`, but keeps `path` itself: deleting
-/// a link does not touch its target.
+/// Whether the rest of a path below the Windows folder is something in `Temp`.
+fn is_temporary(rest: &[String]) -> bool {
+    rest.len() > 1 && rest[0] == "temp"
+}
+
+/// As written, and with links and short names resolved.
+fn both_forms(path: &Path) -> Vec<PathBuf> {
+    let resolved = resolve(path);
+    if resolved == path {
+        vec![resolved]
+    } else {
+        vec![path.to_owned(), resolved]
+    }
+}
+
+/// Resolves links and short names in the folder around `path`, but keeps `path` itself if it is
+/// a link: deleting a link does not touch its target.
 fn resolve(path: &Path) -> PathBuf {
     match (path.parent().map(Path::canonicalize), path.file_name()) {
         (Some(Ok(parent)), Some(name)) => {
@@ -143,7 +194,7 @@ fn resolve(path: &Path) -> PathBuf {
 }
 
 /// Drive or share and all names in lower case. `None` if the path is not a plain absolute one.
-fn names(path: &Path) -> Option<Vec<String>> {
+fn names(path: &Path) -> Option<Names> {
     let text = path.to_string_lossy().to_lowercase();
     let text = if let Some(share) = text.strip_prefix(r"\\?\unc\") {
         format!(r"\\{share}")
@@ -154,7 +205,7 @@ fn names(path: &Path) -> Option<Vec<String>> {
     for component in Path::new(&text).components() {
         match component {
             Component::Prefix(prefix) => {
-                names.push(prefix.as_os_str().to_string_lossy().into_owned())
+                names.push(prefix.as_os_str().to_string_lossy().into_owned());
             }
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
@@ -165,32 +216,32 @@ fn names(path: &Path) -> Option<Vec<String>> {
             Component::ParentDir => return None,
         }
     }
-    let is_absolute = matches!(
-        Path::new(&text).components().next(),
-        Some(Component::Prefix(_))
-    );
-    is_absolute.then_some(names)
+    let first = Path::new(&text).components().next();
+    matches!(first, Some(Component::Prefix(_))).then_some(names)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
+    /// A computer where the documents are in OneDrive and the music is on another drive.
     fn guard() -> Guard {
-        Guard::from(&|name| {
-            let value = match name {
-                "SystemRoot" => r"C:\Windows",
-                "ProgramFiles" | "ProgramW6432" => r"C:\Program Files",
-                "ProgramFiles(x86)" => r"C:\Program Files (x86)",
-                "ProgramData" => r"C:\ProgramData",
-                "USERPROFILE" => r"C:\Users\kim",
-                "APPDATA" => r"C:\Users\kim\AppData\Roaming",
-                "LOCALAPPDATA" => r"C:\Users\kim\AppData\Local",
-                "OneDrive" => r"C:\Users\kim\OneDrive",
-                _ => return None,
-            };
-            Some(value.into())
-        })
+        use Known::*;
+        let folders = [
+            (Windows, r"C:\Windows"),
+            (Programs, r"C:\Program Files"),
+            (Programs, r"C:\Program Files (x86)"),
+            (Personal, r"C:\ProgramData"),
+            (Personal, r"C:\Users"),
+            (Personal, r"C:\Users\kim"),
+            (Personal, r"C:\Users\kim\AppData\Roaming"),
+            (Personal, r"C:\Users\kim\Downloads"),
+            (Personal, r"C:\Users\kim\OneDrive\Dokumente"),
+            (Personal, r"D:\Musik"),
+            (Cloud, r"C:\Users\kim\OneDrive"),
+        ];
+        Guard::from(folders.map(|(k, p)| (k, PathBuf::from(p))).to_vec())
     }
 
     #[test]
@@ -205,30 +256,46 @@ mod tests {
             r"c:\WINDOWS",
             r"\\?\C:\Windows\",
             r"C:\Windows.",
+            r"C:\Windows\.",
             r"C:\Windows\System32",
             r"C:\Windows\System32\drivers\x.sys",
             r"C:\Windows\Temp",
             r"C:\Program Files",
             r"C:\Program Files (x86)",
             r"C:\ProgramData",
+            r"C:\ProgramData\Microsoft",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu",
+            r"C:\ProgramData\Package Cache\{x}",
             r"C:\Users",
             r"C:\Users\kim",
+            r"C:\Users\other",
+            r"C:\Users\Default",
+            r"C:\Users\Public",
+            r"C:\Users\kim\NTUSER.DAT",
             r"C:\Users\kim\AppData",
             r"C:\Users\kim\AppData\Local",
-            r"C:\Users\kim\Documents",
+            r"C:\Users\kim\AppData\LocalLow",
+            r"C:\Users\kim\AppData\Roaming\Microsoft",
+            r"C:\Users\kim\AppData\Roaming\Microsoft\Credentials\x",
+            r"C:\Users\kim\Downloads",
             r"C:\Users\kim\OneDrive",
+            r"C:\Users\kim\OneDrive\Dokumente",
+            r"D:\Musik",
+            r"D:\Windows",
+            r"D:\Windows\System32",
+            r"D:\Users",
+            r"D:\Users\kim",
             r"D:\$RECYCLE.BIN",
             r"D:\System Volume Information",
+            r"\\localhost\C$\Windows\System32",
+            r"\\localhost\C$\Users\kim",
             r"C:\pagefile.sys",
             r"C:\x\..\Windows",
             r"Windows",
             r"",
         ] {
-            assert_eq!(
-                guard().judge(Path::new(path)),
-                Some(Risk::Protected),
-                "{path}"
-            );
+            let risk = guard().judge(Path::new(path));
+            assert_eq!(risk, Some(Risk::Protected), "{path}");
         }
     }
 
@@ -243,15 +310,30 @@ mod tests {
                 r"\\?\C:\Program Files (x86)\Tool\a.dll",
                 Some(Risk::Program),
             ),
+            (r"C:\ProgramData\Tool", None),
             (r"C:\Users\kim\OneDrive\Bilder", Some(Risk::Cloud)),
+            (
+                r"C:\Users\kim\OneDrive\Dokumente\Brief.txt",
+                Some(Risk::Cloud),
+            ),
             (r"C:\Users\kim\Downloads\setup.exe", None),
             (r"C:\Users\kim\AppData\Local\Tool", None),
+            (r"C:\Users\kim\AppData\Local\Microsoft\Teams", None),
             (r"D:\Games", None),
+            (r"D:\Musik\Album", None),
             (r"\\server\share\x", None),
             (r"D:\sub\$Recycle.Bin", None),
+            (r"D:\sub\Windows", None),
         ] {
             assert_eq!(guard().judge(Path::new(path)), risk, "{path}");
         }
+    }
+
+    #[test]
+    fn without_windows_nothing_may_go() {
+        let guard = Guard::from(vec![]);
+        let risk = guard.judge(Path::new(r"D:\Games"));
+        assert_eq!(risk, Some(Risk::Protected));
     }
 
     #[test]
@@ -263,5 +345,31 @@ mod tests {
         assert_eq!(guard.check(&link.join("System32")), Some(Risk::Protected));
         // The link itself may go, because its target stays.
         assert_eq!(guard.check(&link), None);
+    }
+
+    #[test]
+    fn moved_folders_are_protected_in_both_places() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |p: &str| tmp.path().join(p);
+        fs::create_dir_all(at("real").join("kim").join("docs")).unwrap();
+        crate::common::junction(&at("link"), &at("real"));
+        let guard = Guard::from(vec![
+            (Known::Windows, PathBuf::from(r"C:\Windows")),
+            (Known::Personal, at("link").join("kim").join("docs")),
+        ]);
+        for path in ["real", "real/kim", "real/kim/docs", "link/kim/docs"] {
+            let path = at(&path.replace('/', "\\"));
+            assert_eq!(guard.check(&path), Some(Risk::Protected), "{path:?}");
+        }
+        assert_eq!(guard.check(&at("real").join("kim").join("other")), None);
+    }
+
+    #[test]
+    fn this_computer_is_known() {
+        let guard = Guard::new();
+        assert!(!guard.windows.is_empty() && !guard.programs.is_empty());
+        for (_, folder) in known_folders() {
+            assert_eq!(guard.check(&folder), Some(Risk::Protected), "{folder:?}");
+        }
     }
 }

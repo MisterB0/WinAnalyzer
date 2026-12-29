@@ -80,11 +80,11 @@ texts! {
     delete_title: "Endgültig löschen?", "Delete for good?";
     cannot_be_undone: "Das umgeht den Papierkorb und lässt sich nicht rückgängig machen.", "This bypasses the recycle bin and cannot be undone.";
     understood: "Ja, ohne Papierkorb löschen", "Yes, delete without the recycle bin";
-    maybe_more: "Der Scan wurde abgebrochen. Es kann mehr darin sein als angezeigt.", "The scan was stopped. There may be more in it than shown.";
+checking: "Aktueller Inhalt wird geprüft …", "Checking the current contents …";
     is_program: "Das gehört zu einem installierten Programm. Deinstalliere es besser über die Windows-Einstellungen, sonst bleiben Reste zurück.", "This belongs to an installed program. Better uninstall it in the Windows settings, or parts of it stay behind.";
     is_in_cloud: "Das liegt in OneDrive und verschwindet auch in der Cloud und auf deinen anderen Geräten.", "This is in OneDrive and will also disappear from the cloud and your other devices.";
     deleting: "Wird gelöscht …", "Deleting …";
-    is_recycled: "Im Papierkorb. Der Platz wird frei, wenn du ihn leerst.", "Moved to the recycle bin. Empty it to free the space.";
+    is_recycled: "Entfernt. Was im Papierkorb liegt, belegt weiter Platz, bis du ihn leerst.", "Removed. What is in the recycle bin keeps using space until you empty it.";
     is_deleted: "Gelöscht.", "Deleted.";
     not_deleted: "Nicht oder nur teilweise gelöscht. Wiederhole den Scan, um den aktuellen Stand zu sehen.", "Not deleted, or only in part. Scan again to see the current state.";
     has_changed: "Das hat sich seit dem Scan geändert und wurde nicht angefasst. Wiederhole den Scan.", "This has changed since the scan and was not touched. Scan again.";
@@ -275,6 +275,26 @@ pub fn matches(n: u64) -> String {
         _ => pick("Treffer", "matches"),
     };
     format!("{} {word}", count(n))
+}
+
+pub fn contains_unreadable(n: u64) -> String {
+    let count = count(n);
+    pick(
+        format!(
+            "Achtung: {count} Ordner darin ließen sich nicht lesen. Ihr Inhalt fehlt in diesen Zahlen."
+        ),
+        format!(
+            "Careful: {count} of the folders in it could not be read. These numbers do not include their contents."
+        ),
+    )
+}
+
+pub fn differs_from_scan(n: u64) -> String {
+    let files = files(n);
+    pick(
+        format!("Der Inhalt hat sich seit dem Scan geändert. Da waren es {files}."),
+        format!("The contents have changed since the scan, which found {files}."),
+    )
 }
 
 pub fn unreadable(n: u64) -> String {

@@ -46,7 +46,9 @@ The panel at the lower right shows the selected file, or the folder you are in, 
 - **Delete for good** skips the bin. This cannot be undone, so it takes an extra confirmation.
 - **Remove cleanly with Claude** opens Claude with a prepared question about how to uninstall it properly. In the settings you can choose Claude Code, which can do the work on your PC, or ChatGPT instead, and change the question. WinAnalyzer only opens a link that contains the path and size. Claude shows you the question before you send it. ChatGPT may send it right away.
 
-You always see the full path before anything is deleted. Windows, the program folders and your user folders themselves are protected, and nothing can be deleted while a scan is running.
+Before anything is deleted, WinAnalyzer reads the folder again and shows you the full path with the current size and number of files. If something is added or renamed while the question is open, it stops. You can switch off the question for the recycle bin in the settings. It still comes up if the contents have changed since the scan, or if they belong to a program or to OneDrive.
+
+Protected and never deleted: drives, the Windows folder, user profiles, the folders for programs and for program data themselves, and your own folders such as Documents and Downloads, wherever you have moved them. What is inside of your own folders can be deleted. Nothing can be deleted while a scan is running.
 
 ### Settings
 

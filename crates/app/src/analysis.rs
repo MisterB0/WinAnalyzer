@@ -1,6 +1,5 @@
 //! One drive or folder: scene, labels, side panel and everything the mouse does.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -10,10 +9,10 @@ use std::time::Instant;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use eframe::egui_wgpu::{self, wgpu::Device};
 use winanalyzer_core::{
-    Deletion, FileType, LabelText, NodeId, PointKey, Scene, SceneBox, Tree, View,
+    Deletion, FileType, LabelText, NodeId, PointKey, Scene, SceneBox, Survey, Tree, View, survey,
 };
 
-use crate::actions::{self, About, Action, Dialog, Obstacle, is_program};
+use crate::actions::{self, About, Action, Dialog, Obstacle};
 use crate::anim::{Animation, Disc, Motion, is_other_world};
 use crate::ask;
 use crate::camera::{Camera, Plane, Pose};
@@ -22,7 +21,7 @@ use crate::quality::Quality;
 use crate::render::{Frame, Geometry, ScenePaint, color};
 use crate::settings::Settings;
 use crate::shell;
-use crate::style::{ACTIVE, HOVERED, LINE, choice, outlined};
+use crate::style::{self, ACTIVE, HOVERED, LINE, choice, outlined};
 use crate::text;
 use crate::worker::{Arrangement, Detail, Found, Hover, Info, Purpose, Row, State, Worker};
 
@@ -119,8 +118,16 @@ pub struct Analysis {
     detail: Option<Detail>,
     asked_detail: Option<NodeId>,
     dialog: Option<Dialog>,
-    /// What is being deleted in the background.
-    deleting: Option<(Detail, bool, Receiver<Outcome>)>,
+    /// A fresh look at what the user wants to delete.
+    checking: Option<(Detail, About, Receiver<Option<Survey>>)>,
+    /// What is being deleted in the background, and by which scan it was found.
+    deleting: Option<(Detail, u64, Receiver<Outcome>)>,
+    /// Counts the scans. Ids of files are only valid for one of them.
+    scan_number: u64,
+    deleting_permanently: bool,
+    /// Nothing can be deleted until then. After a deletion the buttons are about something
+    /// else, which a second click must not hit.
+    rest_until: f64,
     /// Reports of what happened, and until when they are shown.
     message: Option<(&'static str, f64)>,
     messages: (Sender<&'static str>, Receiver<&'static str>),
@@ -184,7 +191,11 @@ impl Analysis {
             detail: None,
             asked_detail: None,
             dialog: None,
+            checking: None,
             deleting: None,
+            scan_number: 0,
+            deleting_permanently: false,
+            rest_until: 0.0,
             message: None,
             messages: mpsc::channel(),
             next: Next::Stay,
@@ -232,15 +243,21 @@ impl Analysis {
         if let Some(found) = update.found.filter(|f| f.text == self.search.trim()) {
             self.found = Some(found);
         }
+        let rows = self.info.iter().flat_map(|i| &i.rows);
+        let rows = rows.chain(self.found.iter().flat_map(|f| &f.rows));
+        let path = update.detail.iter().filter_map(|d| d.path.to_str());
+        style::add_fonts(ctx, rows.map(|r| r.name.as_str()).chain(path));
         if let Some(detail) = update.detail.filter(|d| Some(d.node) == self.asked_detail) {
             self.detail = Some(detail);
         }
-        for (purpose, path) in update.paths {
+        for (purpose, detail) in update.paths {
             match purpose {
-                Purpose::Copy => ctx.copy_text(shell::plain(&path).to_string_lossy().into_owned()),
-                Purpose::Open => self.launch(ctx, shell::plain(&path).into_os_string()),
+                Purpose::Copy => {
+                    ctx.copy_text(shell::plain(&detail.path).to_string_lossy().into_owned());
+                }
+                Purpose::Open => self.open_file(ctx, detail),
                 // Nothing helpful could be said if Explorer itself does not start.
-                Purpose::Show => drop(shell::show_in_explorer(&path)),
+                Purpose::Show => drop(shell::show_in_explorer(&detail.path)),
             }
         }
         if let Some(scene) = update.scene {
@@ -443,32 +460,25 @@ impl Analysis {
         }
     }
 
+    /// What keeps the selection from being deleted.
+    fn obstacle(&self, detail: &Detail, now: f64) -> Option<Obstacle> {
+        let busy = self.is_busy() || now < self.rest_until;
+        Obstacle::find(detail, self.scanning(), busy)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.checking.is_some() || self.deleting.is_some()
+    }
+
     fn act(&mut self, ctx: &egui::Context, action: Action, now: f64) {
         let Some(detail) = self.detail.clone() else {
             return;
         };
-        let ask = |about| {
-            Some(Dialog {
-                about,
-                detail: detail.clone(),
-                incomplete: self
-                    .info
-                    .as_ref()
-                    .is_some_and(|i| i.state == State::Stopped),
-                understood: false,
-            })
-        };
         match action {
-            Action::Open if !detail.is_dir && is_program(&detail.name) => {
-                self.dialog = ask(About::Run);
-            }
-            Action::Open => self.launch(ctx, shell::plain(&detail.path).into_os_string()),
+            Action::Open => self.open_file(ctx, detail),
             Action::Show => drop(shell::show_in_explorer(&detail.path)),
-            Action::Recycle if self.settings.confirm_recycling || detail.risk.is_some() => {
-                self.dialog = ask(About::Recycle);
-            }
-            Action::Recycle => self.delete(ctx, detail, false),
-            Action::Delete => self.dialog = ask(About::Delete),
+            Action::Recycle => self.check(ctx, detail, About::Recycle, now),
+            Action::Delete => self.check(ctx, detail, About::Delete, now),
             Action::Ask => {
                 let path = shell::plain(&detail.path);
                 let prompt = ask::prompt(
@@ -482,38 +492,111 @@ impl Analysis {
                     ctx.copy_text(text);
                     self.message = Some((text::question_copied(), now + 8.0));
                 }
-                self.launch(ctx, question.link.into());
+                self.launch(ctx, move || winanalyzer_core::open_link(&question.link));
             }
         }
     }
 
+    /// Programs only start after a question.
+    fn open_file(&mut self, ctx: &egui::Context, detail: Detail) {
+        if !detail.is_dir && winanalyzer_core::is_dangerous(&detail.name) {
+            self.dialog = Some(Dialog::new(About::Run, detail, None));
+        } else {
+            self.launch_file(ctx, detail);
+        }
+    }
+
+    fn launch_file(&self, ctx: &egui::Context, detail: Detail) {
+        self.launch(ctx, move || {
+            // Showing it is the next best thing if Windows does not know what to do with it.
+            winanalyzer_core::open_path(&detail.path)
+                || shell::show_in_explorer(&detail.path).is_ok()
+        });
+    }
+
     /// Opens something outside of the app. Programs can take a while to react.
-    fn launch(&self, ctx: &egui::Context, target: OsString) {
+    fn launch(&self, ctx: &egui::Context, open: impl FnOnce() -> bool + Send + 'static) {
         let (sender, ctx) = (self.messages.0.clone(), ctx.clone());
         thread::spawn(move || {
-            if !winanalyzer_core::open(&target) {
+            if !open() {
                 let _ = sender.send(text::cannot_open());
                 ctx.request_repaint();
             }
         });
     }
 
-    fn delete(&mut self, ctx: &egui::Context, detail: Detail, permanently: bool) {
-        if Obstacle::find(&detail, self.scanning(), self.deleting.is_some()).is_some() {
+    /// First step of a deletion: find out what is there now. The scan can be hours old.
+    fn check(&mut self, ctx: &egui::Context, detail: Detail, about: About, now: f64) {
+        if self.obstacle(&detail, now).is_some() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
-        let (window, ctx, target) = (self.window, ctx.clone(), detail.clone());
+        let (ctx, path) = (ctx.clone(), detail.path.clone());
         thread::spawn(move || {
-            let outcome = if is_unchanged(&target) {
-                Outcome::Tried(winanalyzer_core::delete(&target.path, permanently, window))
-            } else {
-                Outcome::Changed
+            let _ = sender.send(survey(&path));
+            ctx.request_repaint();
+        });
+        self.checking = Some((detail, about, receiver));
+    }
+
+    /// Second step: ask the user, with the numbers of right now.
+    fn finish_checking(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((_, _, receiver)) = &self.checking else {
+            return;
+        };
+        let survey = match receiver.try_recv() {
+            Ok(survey) => survey,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let (detail, about, _) = self.checking.take().expect("checked above");
+        let Some(survey) = survey else {
+            self.message = Some((text::has_changed(), now + 10.0));
+            return;
+        };
+        let dialog = Dialog::new(about, detail, Some(survey));
+        // Without surprises, the user may have chosen not to be asked.
+        if about == About::Recycle && !self.settings.confirm_recycling && dialog.is_as_expected() {
+            self.delete(ctx, dialog, now);
+        } else {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    /// Last step. Looks once more, because the question may have been open for a long time.
+    fn delete(&mut self, ctx: &egui::Context, dialog: Dialog, now: f64) {
+        let Dialog {
+            about,
+            detail,
+            survey: Some(expected),
+            ..
+        } = dialog
+        else {
+            return;
+        };
+        let allowed = match about {
+            About::Run => false,
+            About::Recycle => true,
+            About::Delete => dialog.understood,
+        };
+        if !allowed || self.obstacle(&detail, now).is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let (window, ctx, path) = (self.window, ctx.clone(), detail.path.clone());
+        thread::spawn(move || {
+            let outcome = match survey(&path) {
+                Some(found) if found.mark == expected.mark && found.is_dir == expected.is_dir => {
+                    let permanently = about == About::Delete;
+                    Outcome::Tried(winanalyzer_core::delete(&path, permanently, window))
+                }
+                _ => Outcome::Changed,
             };
             let _ = sender.send(outcome);
             ctx.request_repaint();
         });
-        self.deleting = Some((detail, permanently, receiver));
+        self.deleting = Some((detail, self.scan_number, receiver));
+        self.deleting_permanently = about == About::Delete;
     }
 
     /// Reports what became of a deletion and takes what is gone out of the picture.
@@ -526,21 +609,15 @@ impl Analysis {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Outcome::Tried(Deletion::Incomplete),
         };
-        let (detail, permanently, _) = self.deleting.take().expect("checked above");
+        let (detail, scan_number, _) = self.deleting.take().expect("checked above");
+        self.rest_until = now + 1.5;
         let message = match outcome {
             Outcome::Tried(Deletion::Done) => {
-                let focus = self.pending.or(self.animation.scene().map(|s| s.focus));
-                if focus == Some(detail.node)
-                    && let Some(parent) = detail.parent
-                {
-                    self.open(parent, true);
+                // After another scan, the id belongs to something else.
+                if scan_number == self.scan_number {
+                    self.forget(&detail);
                 }
-                if self.selected == Some(detail.node) {
-                    self.selected = None;
-                }
-                self.worker.remove(detail.node);
-                self.asked_detail = None;
-                if permanently {
+                if self.deleting_permanently {
                     text::is_deleted()
                 } else {
                     text::is_recycled()
@@ -553,18 +630,30 @@ impl Analysis {
         self.message = Some((message, now + 10.0));
     }
 
-    fn show_dialog(&mut self, ctx: &egui::Context) {
+    /// Takes something out of the picture that no longer exists.
+    fn forget(&mut self, detail: &Detail) {
+        let focus = self.pending.or(self.animation.scene().map(|s| s.focus));
+        if focus == Some(detail.node)
+            && let Some(parent) = detail.parent
+        {
+            self.open(parent, true);
+        }
+        if self.selected == Some(detail.node) {
+            self.selected = None;
+        }
+        self.worker.remove(detail.node);
+        self.asked_detail = None;
+    }
+
+    fn show_dialog(&mut self, ctx: &egui::Context, now: f64) {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
         match dialog.show(ctx) {
             None => self.dialog = Some(dialog),
             Some(false) => {}
-            Some(true) => match dialog.about {
-                About::Run => self.launch(ctx, shell::plain(&dialog.detail.path).into_os_string()),
-                About::Recycle => self.delete(ctx, dialog.detail, false),
-                About::Delete => self.delete(ctx, dialog.detail, true),
-            },
+            Some(true) if dialog.about == About::Run => self.launch_file(ctx, dialog.detail),
+            Some(true) => self.delete(ctx, dialog, now),
         }
     }
 
@@ -603,6 +692,8 @@ impl Analysis {
         self.detail = None;
         self.asked_detail = None;
         self.dialog = None;
+        self.checking = None;
+        self.scan_number += 1;
         self.hover = None;
         self.selected = None;
         self.set_search(String::new());
@@ -851,6 +942,8 @@ impl Analysis {
     fn message(&mut self, ui: &egui::Ui, rect: Rect, now: f64) {
         let message = if self.deleting.is_some() {
             text::deleting()
+        } else if self.checking.is_some() {
+            text::checking()
         } else {
             match self.message {
                 Some((message, until)) if now < until => {
@@ -1146,7 +1239,8 @@ impl Analysis {
                 } else {
                     text::rescan()
                 };
-                if ui.add(outlined(label)).clicked() {
+                // Until a deletion is done, its result belongs to this scan.
+                if ui.add_enabled(!self.is_busy(), outlined(label)).clicked() {
                     if scanning {
                         self.worker.stop();
                     } else {
@@ -1258,7 +1352,12 @@ impl Analysis {
         let step = frame_time.min(0.05);
         self.last_frame = now;
         self.receive(ui.ctx(), now);
+        self.finish_checking(ui.ctx(), now);
         self.finish_deleting(now);
+        if now < self.rest_until {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.update_detail();
         if let Ok(message) = self.messages.1.try_recv() {
             self.message = Some((message, now + 8.0));
@@ -1284,9 +1383,7 @@ impl Analysis {
                         ..Default::default()
                     }))
                     .show(ui, |ui| {
-                        let obstacle = self.detail.as_ref().and_then(|d| {
-                            Obstacle::find(d, self.scanning(), self.deleting.is_some())
-                        });
+                        let obstacle = self.detail.as_ref().and_then(|d| self.obstacle(d, now));
                         let assistant = self.settings.assistant;
                         action = actions::panel(ui, self.detail.as_ref(), obstacle, assistant);
                     });
@@ -1299,7 +1396,7 @@ impl Analysis {
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ui, |ui| self.canvas(ui, now));
         self.menu_was_open = egui::Popup::is_any_open(ui.ctx()) || self.dialog.is_some();
-        self.show_dialog(ui.ctx());
+        self.show_dialog(ui.ctx(), now);
         self.search_had_focus = self.search_has_focus;
 
         // Only after a frame that asked for the next one does the time in between say something
@@ -1367,14 +1464,6 @@ enum Outcome {
     Tried(Deletion),
     /// Something else is at the path now.
     Changed,
-}
-
-/// Whether there still is what the scan found. If it is gone, that is fine as well.
-fn is_unchanged(detail: &Detail) -> bool {
-    detail.path.symlink_metadata().map_or(true, |meta| {
-        let is_link = meta.is_symlink();
-        meta.is_dir() == detail.is_dir && (is_link || meta.is_dir() || meta.len() == detail.logical)
-    })
 }
 
 fn start_worker(ctx: &egui::Context, root: &std::path::Path, how: Arrangement) -> Worker {
@@ -1806,16 +1895,36 @@ mod tests {
         h.app.detail.clone().unwrap()
     }
 
+    /// Clicks on "delete" and waits for the question.
+    fn ask_to_delete(h: &mut Harness, about: About) {
+        let ctx = h.ctx.clone();
+        let detail = h.app.detail.clone().unwrap();
+        h.app.check(&ctx, detail, about, 1e9);
+        assert!(h.app.checking.is_some() && h.app.dialog.is_none());
+        h.until(|app| app.checking.is_none());
+    }
+
+    /// Confirms the question, including the checkbox, and waits for the result.
+    fn confirm(h: &mut Harness) {
+        let ctx = h.ctx.clone();
+        let mut dialog = h.app.dialog.take().unwrap();
+        // Without the checkbox, nothing happens.
+        h.app.delete(&ctx, dialog.clone(), 1e9);
+        assert!(h.app.deleting.is_none());
+        dialog.understood = true;
+        h.app.delete(&ctx, dialog, 1e9);
+        assert!(h.app.deleting.is_some());
+        h.until(|app| app.deleting.is_none());
+    }
+
     #[test]
-    fn deleting_needs_two_steps_and_updates_the_picture() {
+    fn deleting_asks_and_updates_the_picture() {
         let mut h = Harness::new();
         let top = h.opened();
         let files = h.app.info.as_ref().unwrap().files;
         let detail = select(&mut h, "small");
         assert_eq!(detail.files, 2);
-        let ctx = h.ctx.clone();
-        h.app.act(&ctx, Action::Delete, 0.0);
-        h.frame(vec![]);
+        ask_to_delete(&mut h, About::Delete);
         h.frame(vec![]);
         // Esc closes the question and nothing else.
         h.escape();
@@ -1823,26 +1932,15 @@ mod tests {
         assert!(h.app.dialog.is_none() && detail.path.exists());
         assert_eq!(h.opened(), "small");
 
-        h.app.act(&ctx, Action::Delete, 0.0);
-        let dialog = h.app.dialog.take().unwrap();
-        assert!(!dialog.understood && dialog.detail.path == detail.path);
+        ask_to_delete(&mut h, About::Delete);
         // Another selection in the meantime does not change what is deleted.
         h.app.open(Tree::ROOT, true);
-        h.app.delete(&ctx, dialog.detail, true);
-        assert!(h.app.deleting.is_some());
-        h.until(|app| app.deleting.is_none());
+        confirm(&mut h);
         assert!(!detail.path.exists());
         h.until(|app| app.info.as_ref().unwrap().files == files - 2);
         assert_eq!(h.opened(), top);
-        assert!(
-            h.app
-                .info
-                .as_ref()
-                .unwrap()
-                .rows
-                .iter()
-                .all(|r| r.name != "small")
-        );
+        let rows = &h.app.info.as_ref().unwrap().rows;
+        assert!(rows.iter().all(|r| r.name != "small"));
         assert!(h.path().join("big").join("own.zip").exists());
     }
 
@@ -1850,31 +1948,67 @@ mod tests {
     fn deleting_the_opened_folder_goes_up() {
         let mut h = Harness::new();
         let top = h.opened();
-        let detail = select(&mut h, "small");
-        let ctx = h.ctx.clone();
-        h.app.delete(&ctx, detail, true);
-        h.until(|app| app.deleting.is_none() && app.pending.is_none());
+        select(&mut h, "small");
+        ask_to_delete(&mut h, About::Delete);
+        confirm(&mut h);
         h.until_opened(&top);
+        // The buttons are about the folder around it now. A second click must not hit it.
+        let now = h.app.started.elapsed().as_secs_f64();
+        assert!(h.app.rest_until > now);
     }
 
     #[test]
-    fn changed_files_are_not_deleted() {
+    fn the_question_shows_what_is_there_now() {
+        let mut h = Harness::new();
+        let detail = select(&mut h, "small");
+        fs::write(detail.path.join("new.txt"), vec![0; 100_000]).unwrap();
+        ask_to_delete(&mut h, About::Recycle);
+        let dialog = h.app.dialog.as_ref().unwrap();
+        assert_eq!(dialog.survey.as_ref().unwrap().files, 3);
+        assert!(!dialog.is_as_expected());
+    }
+
+    #[test]
+    fn changes_while_the_question_is_open_stop_the_deletion() {
+        let mut h = Harness::new();
+        let detail = select(&mut h, "small");
+        ask_to_delete(&mut h, About::Delete);
+        fs::write(detail.path.join("important.txt"), "x").unwrap();
+        confirm(&mut h);
+        assert_eq!(h.app.message.unwrap().0, text::has_changed());
+        assert!(detail.path.join("important.txt").exists());
+        assert!(detail.path.join("own.zip").exists());
+    }
+
+    #[test]
+    fn recycling_without_a_question_only_without_surprises() {
+        let mut h = Harness::new();
+        h.app.settings.confirm_recycling = false;
+        let detail = select(&mut h, "small");
+        let ctx = h.ctx.clone();
+        fs::write(detail.path.join("new.txt"), "x").unwrap();
+        h.app.check(&ctx, detail, About::Recycle, 1e9);
+        h.until(|app| app.checking.is_none());
+        assert!(h.app.dialog.is_some() && h.app.deleting.is_none());
+    }
+
+    #[test]
+    fn late_results_do_not_touch_another_scan() {
         let mut h = Harness::new();
         select(&mut h, "small");
-        let point = h.app.animation.scene().unwrap().points.iter();
-        let file = point.filter_map(|p| match p.key {
-            PointKey::File(f) if p.file_type == FileType::Archive && !p.dimmed => Some(f),
-            _ => None,
-        });
-        h.app.selected = file.max();
-        h.until(|app| app.detail.as_ref().is_some_and(|d| d.name == "own.zip"));
-        let detail = h.app.detail.clone().unwrap();
-        fs::write(&detail.path, "something new").unwrap();
+        ask_to_delete(&mut h, About::Delete);
+        let mut dialog = h.app.dialog.take().unwrap();
+        dialog.understood = true;
         let ctx = h.ctx.clone();
-        h.app.delete(&ctx, detail.clone(), true);
-        h.until(|app| app.deleting.is_none());
-        assert_eq!(h.app.message.unwrap().0, text::has_changed());
-        assert!(detail.path.exists());
+        h.app.delete(&ctx, dialog, 1e9);
+        h.app.rescan(&ctx);
+        h.until(|app| app.deleting.is_none() && !app.scanning() && app.is_settled());
+        for _ in 0..5 {
+            h.frame(vec![]);
+        }
+        let rows = &h.app.info.as_ref().unwrap().rows;
+        assert!(rows.iter().any(|r| r.name == "big"));
+        assert!(h.path().join("big").exists());
     }
 
     #[test]
@@ -1889,12 +2023,17 @@ mod tests {
         let mut during_scan = protected.clone();
         during_scan.risk = None;
         for detail in [root, protected] {
-            h.app.delete(&ctx, detail, true);
+            h.app.check(&ctx, detail.clone(), About::Delete, 1e9);
+            assert!(h.app.checking.is_none());
+            // Not even if a question had come up somehow.
+            let mut dialog = Dialog::new(About::Delete, detail.clone(), survey(&detail.path));
+            dialog.understood = true;
+            h.app.delete(&ctx, dialog, 1e9);
             assert!(h.app.deleting.is_none());
         }
         h.app.info.as_mut().unwrap().state = State::Scanning;
-        h.app.delete(&ctx, during_scan, true);
-        assert!(h.app.deleting.is_none());
+        h.app.check(&ctx, during_scan, About::Delete, 1e9);
+        assert!(h.app.checking.is_none());
         assert!(h.path().join("small").exists());
     }
 
@@ -1907,6 +2046,10 @@ mod tests {
         h.app.detail = Some(detail);
         let ctx = h.ctx.clone();
         h.app.act(&ctx, Action::Open, 0.0);
+        assert_eq!(h.app.dialog.take().unwrap().about, About::Run);
+        // The context menu goes the same way.
+        let detail = h.app.detail.clone().unwrap();
+        h.app.open_file(&ctx, detail);
         assert_eq!(h.app.dialog.as_ref().unwrap().about, About::Run);
     }
 

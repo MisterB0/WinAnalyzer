@@ -67,8 +67,6 @@ pub struct Detail {
     pub is_dir: bool,
     /// Occupied on disk.
     pub bytes: u64,
-    /// File size. Tells whether it is still the same file.
-    pub logical: u64,
     pub files: u64,
     pub risk: Option<Risk>,
 }
@@ -106,7 +104,7 @@ pub struct Update {
     pub hover: Option<Hover>,
     pub found: Option<Found>,
     pub detail: Option<Detail>,
-    pub paths: Vec<(Purpose, PathBuf)>,
+    pub paths: Vec<(Purpose, Detail)>,
 }
 
 /// How the opened folder is shown.
@@ -418,7 +416,8 @@ impl<'a> Publisher<'a> {
         update.hover = hover.map(|key| describe(tree, key));
         update.paths = paths
             .into_iter()
-            .map(|(purpose, node)| (purpose, tree.path(node)))
+            .filter(|(_, node)| !tree.is_removed(*node))
+            .map(|(purpose, node)| (purpose, self.detail(tree, node)))
             .collect();
         let searching = !search.is_empty()
             && (search_is_new
@@ -485,7 +484,6 @@ impl<'a> Publisher<'a> {
             name: tree.name(node).to_string_lossy().into_owned(),
             is_dir: tree.kind(node) == EntryKind::Dir,
             bytes: tree.allocated(node),
-            logical: tree.logical(node),
             files: tree.totals(node).map_or(0, |t| t.files),
             risk: self.guard.check(&path),
             path,
@@ -821,7 +819,7 @@ mod tests {
             paths.append(&mut worker.take().paths);
         }
         assert_eq!((paths[0].0, paths[1].0), (Purpose::Copy, Purpose::Show));
-        assert!(paths[0].1.ends_with(r"sub\Film.mp4") && paths[1].1.ends_with("sub"));
+        assert!(paths[0].1.path.ends_with(r"sub\Film.mp4") && paths[1].1.path.ends_with("sub"));
     }
 
     #[test]

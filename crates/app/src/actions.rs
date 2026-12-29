@@ -1,11 +1,11 @@
 //! What can be done with the selected file or folder.
 
 use eframe::egui::{self, Color32, vec2};
-use winanalyzer_core::Risk;
+use winanalyzer_core::{Risk, Survey};
 
 use crate::ask::Assistant;
 use crate::shell;
-use crate::style::{modal, outlined};
+use crate::style::{self, modal, outlined};
 use crate::text;
 use crate::worker::Detail;
 
@@ -58,7 +58,7 @@ pub fn panel(
     };
     ui.add(egui::Label::new(egui::RichText::new(name).size(17.0)).truncate())
         .on_hover_text(shell::plain(&detail.path).to_string_lossy());
-    ui.label(summary(detail));
+    ui.label(summary(detail.bytes, detail.is_dir.then_some(detail.files)));
     ui.add_space(4.0);
 
     let half = (ui.available_width() - 8.0) / 2.0;
@@ -86,13 +86,9 @@ pub fn panel(
     clicked
 }
 
-fn summary(detail: &Detail) -> String {
-    let size = text::size(detail.bytes);
-    if detail.is_dir {
-        format!("{size}, {}", text::files(detail.files))
-    } else {
-        size
-    }
+fn summary(bytes: u64, files: Option<u64>) -> String {
+    let size = text::size(bytes);
+    files.map_or(size.clone(), |n| format!("{size}, {}", text::files(n)))
 }
 
 /// A question that has to be answered before something happens.
@@ -101,8 +97,8 @@ pub struct Dialog {
     pub about: About,
     /// Exactly this is acted upon, whatever gets selected in the meantime.
     pub detail: Detail,
-    /// The scan was stopped, so there may be more than it says.
-    pub incomplete: bool,
+    /// What is there right now. Not needed to open something.
+    pub survey: Option<Survey>,
     pub understood: bool,
 }
 
@@ -115,6 +111,28 @@ pub enum About {
 }
 
 impl Dialog {
+    pub fn new(about: About, detail: Detail, survey: Option<Survey>) -> Dialog {
+        Dialog {
+            about,
+            detail,
+            survey,
+            understood: false,
+        }
+    }
+
+    /// Whether everything can be read and is as the scan has found it.
+    pub fn is_as_expected(&self) -> bool {
+        self.detail.risk.is_none()
+            && self.survey.as_ref().is_some_and(|s| {
+                let files = if self.detail.is_dir {
+                    self.detail.files
+                } else {
+                    1
+                };
+                s.unreadable == 0 && s.is_dir == self.detail.is_dir && s.files == files
+            })
+    }
+
     /// Returns the answer once there is one.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<bool> {
         let response = modal("question", 520.0).show(ctx, |ui| {
@@ -129,21 +147,31 @@ impl Dialog {
             let path = shell::plain(&self.detail.path)
                 .to_string_lossy()
                 .into_owned();
+            let path = style::revealed(ui.ctx(), &path);
             egui::Frame::new()
-                .stroke(egui::Stroke::new(1.0, crate::style::LINE))
+                .stroke(egui::Stroke::new(1.0, style::LINE))
                 .corner_radius(4.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(path).wrap_mode(egui::TextWrapMode::Wrap));
-                    ui.label(summary(&self.detail));
+                    ui.label(match &self.survey {
+                        Some(s) if s.is_dir => summary(s.bytes, Some(s.files)),
+                        Some(s) => summary(s.bytes, None),
+                        None => summary(self.detail.bytes, None),
+                    });
                 });
             ui.add_space(8.0);
             if self.about == About::Run {
                 ui.label(text::run_warning());
             } else {
-                if self.incomplete {
-                    ui.label(text::maybe_more());
+                if let Some(survey) = &self.survey {
+                    if survey.unreadable > 0 {
+                        ui.label(text::contains_unreadable(survey.unreadable));
+                    }
+                    if survey.is_dir && survey.files != self.detail.files {
+                        ui.label(text::differs_from_scan(self.detail.files));
+                    }
                 }
                 match self.detail.risk {
                     Some(Risk::Program) => drop(ui.label(text::is_program())),
@@ -165,7 +193,7 @@ impl Dialog {
                 }
                 let allowed = self.about != About::Delete || self.understood;
                 let button = outlined(confirm).fill(if allowed {
-                    crate::style::ACTIVE
+                    style::ACTIVE
                 } else {
                     Color32::BLACK
                 });
@@ -179,55 +207,5 @@ impl Dialog {
             return Some(false);
         }
         response.inner
-    }
-}
-
-/// Files that do something when they are opened, instead of being shown.
-pub fn is_program(name: &str) -> bool {
-    let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
-    [
-        "exe",
-        "com",
-        "scr",
-        "msi",
-        "msp",
-        "bat",
-        "cmd",
-        "ps1",
-        "vbs",
-        "vbe",
-        "js",
-        "jse",
-        "wsf",
-        "wsh",
-        "hta",
-        "reg",
-        "cpl",
-        "jar",
-        "lnk",
-        "url",
-        "pif",
-        "msc",
-        "appx",
-        "msix",
-        "appinstaller",
-        "application",
-    ]
-    .iter()
-    .any(|e| extension.trim_end().eq_ignore_ascii_case(e))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn programs_are_recognized() {
-        for name in ["a.exe", "b.BAT", "photo.jpg.lnk", "x.exe "] {
-            assert!(is_program(name), "{name}");
-        }
-        for name in ["a.txt", "exe", "film.mp4", "exe.d"] {
-            assert!(!is_program(name), "{name}");
-        }
     }
 }

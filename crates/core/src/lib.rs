@@ -13,6 +13,7 @@ mod queue;
 mod scan;
 mod scene;
 mod search;
+mod survey;
 mod tree;
 #[allow(unsafe_code)]
 mod win;
@@ -26,10 +27,11 @@ pub use guard::{Guard, Risk};
 pub use scan::{ScanError, ScanOptions, ScanResult, ScanStats, normalize_root, scan};
 pub use scene::{LabelText, PointKey, Scene, SceneBox, SceneLabel, ScenePoint, View, ViewOptions};
 pub use search::{SearchResult, search};
+pub use survey::{Survey, survey};
 pub use tree::{DirTotals, NodeId, Tree};
 pub use win::{
-    Deletion, Drive, animations_enabled, delete, drives, open, opens_links, prefers_german,
-    read_drive, show_error, volume_used,
+    Deletion, Drive, animations_enabled, delete, drives, is_dangerous, open_link, open_path,
+    opens_links, prefers_german, read_drive, show_error, volume_used,
 };
 
 #[cfg(test)]

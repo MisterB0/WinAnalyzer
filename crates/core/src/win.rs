@@ -1,9 +1,9 @@
 //! The only module that talks to the Windows API, and the only one with `unsafe` code.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::mem::{offset_of, size_of};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -21,20 +21,30 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows_sys::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows_sys::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-    FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+    AssocIsDangerous, FO_DELETE, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FOLDERID_Desktop, FOLDERID_Documents,
+    FOLDERID_Downloads, FOLDERID_Fonts, FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramData,
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Public,
+    FOLDERID_RoamingAppData, FOLDERID_SavedGames, FOLDERID_SkyDrive, FOLDERID_UserProfiles,
+    FOLDERID_Videos, FOLDERID_Windows, KF_FLAG_DONT_VERIFY, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
     SystemParametersInfoW,
 };
+use windows_sys::core::GUID;
 
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
 use crate::guard::{Guard, Risk};
@@ -265,6 +275,137 @@ pub fn animations_enabled() -> bool {
     ok == 0 || enabled != 0
 }
 
+/// Why a folder is important.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Known {
+    Windows,
+    Programs,
+    Cloud,
+    /// Of the user or shared by all users.
+    Personal,
+}
+
+/// Where the important folders of this computer are, even if the user has moved them.
+pub(crate) fn known_folders() -> Vec<(Known, PathBuf)> {
+    const FOLDERS: [(Known, GUID); 20] = [
+        (Known::Windows, FOLDERID_Windows),
+        (Known::Programs, FOLDERID_ProgramFiles),
+        (Known::Programs, FOLDERID_ProgramFilesX64),
+        (Known::Programs, FOLDERID_ProgramFilesX86),
+        (Known::Cloud, FOLDERID_SkyDrive),
+        (Known::Personal, FOLDERID_ProgramData),
+        (Known::Personal, FOLDERID_UserProfiles),
+        (Known::Personal, FOLDERID_Public),
+        (Known::Personal, FOLDERID_Profile),
+        (Known::Personal, FOLDERID_RoamingAppData),
+        (Known::Personal, FOLDERID_LocalAppData),
+        (Known::Personal, FOLDERID_LocalAppDataLow),
+        (Known::Personal, FOLDERID_Desktop),
+        (Known::Personal, FOLDERID_Documents),
+        (Known::Personal, FOLDERID_Downloads),
+        (Known::Personal, FOLDERID_Music),
+        (Known::Personal, FOLDERID_Pictures),
+        (Known::Personal, FOLDERID_Videos),
+        (Known::Personal, FOLDERID_SavedGames),
+        (Known::Personal, FOLDERID_Fonts),
+    ];
+    let mut folders: Vec<_> = FOLDERS
+        .iter()
+        .filter_map(|(known, id)| Some((*known, known_folder(id)?)))
+        .collect();
+
+    // The real one, even in a remote session that has a Windows folder of its own.
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is as long as stated.
+    let length =
+        unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if 0 < length && length < buffer.len() {
+        let windows = PathBuf::from(OsString::from_wide(&buffer[..length]));
+        folders.push((Known::Windows, windows));
+    }
+    let clouds = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"];
+    let clouds = clouds.into_iter().filter_map(std::env::var_os);
+    folders.extend(clouds.map(|p| (Known::Cloud, PathBuf::from(p))));
+    folders
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: the id and the pointer for the result refer to live variables.
+    let status =
+        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, ptr::null_mut(), &mut text) };
+    let path = (status >= 0 && !text.is_null()).then(|| {
+        // SAFETY: on success, Windows returns a zero-terminated text.
+        let units = unsafe {
+            let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+            std::slice::from_raw_parts(text, length)
+        };
+        PathBuf::from(OsString::from_wide(units))
+    });
+    // SAFETY: the text belongs to us, even after a failure. Null is allowed.
+    unsafe { CoTaskMemFree(text.cast_const().cast()) };
+    path
+}
+
+/// Whether Windows considers files of this type a danger, like programs and scripts.
+pub fn is_dangerous(name: &str) -> bool {
+    // Windows ignores dots and spaces at the end.
+    let name = name.trim_end_matches(['.', ' ']);
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    const MORE: [&str; 32] = [
+        "exe",
+        "com",
+        "scr",
+        "pif",
+        "msi",
+        "msp",
+        "msu",
+        "bat",
+        "cmd",
+        "ps1",
+        "vbs",
+        "vbe",
+        "js",
+        "jse",
+        "wsf",
+        "wsh",
+        "wsc",
+        "sct",
+        "hta",
+        "reg",
+        "cpl",
+        "jar",
+        "lnk",
+        "url",
+        "msc",
+        "chm",
+        "scf",
+        "xll",
+        "py",
+        "pyw",
+        "diagcab",
+        "settingcontent-ms",
+    ];
+    const PACKAGES: [&str; 7] = [
+        "appx",
+        "appxbundle",
+        "msix",
+        "msixbundle",
+        "appinstaller",
+        "application",
+        "appref-ms",
+    ];
+    let is = |e: &&str| extension.eq_ignore_ascii_case(e);
+    if MORE.iter().chain(&PACKAGES).any(is) {
+        return true;
+    }
+    let text: Vec<u16> = format!(".{extension}").encode_utf16().chain([0]).collect();
+    // SAFETY: the text is zero-terminated.
+    unsafe { AssocIsDangerous(text.as_ptr()) != 0 }
+}
+
 /// What became of a request to delete something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deletion {
@@ -281,11 +422,16 @@ pub enum Deletion {
 /// Windows shows its own dialogs on top of `window` (0 for none): for progress, for
 /// administrator rights, and if something does not fit into the recycle bin. Blocks meanwhile.
 pub fn delete(path: &Path, permanently: bool, window: isize) -> Deletion {
-    let is_there = || path.symlink_metadata().is_ok();
+    // An unplugged drive or a lost network is not the same as deleted.
+    let is_gone = || {
+        let error = path.symlink_metadata().err();
+        error.is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && path.parent().is_some_and(|p| p.symlink_metadata().is_ok())
+    };
     if Guard::new().check(path) == Some(Risk::Protected) {
         return Deletion::Refused;
     }
-    if !is_there() {
+    if is_gone() {
         return Deletion::Done;
     }
     if let Some(plain) = shell_path(path) {
@@ -298,7 +444,8 @@ pub fn delete(path: &Path, permanently: bool, window: isize) -> Deletion {
             // Ask before anything is deleted for good that was meant for the bin.
             flags |= FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
         }
-        if window == 0 {
+        // Never suppress the question whether something may be deleted for good.
+        if window == 0 && permanently {
             flags |= FOF_SILENT | FOF_NOERRORUI;
         }
         let mut operation = SHFILEOPSTRUCTW {
@@ -324,15 +471,29 @@ pub fn delete(path: &Path, permanently: bool, window: isize) -> Deletion {
             std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
         };
     }
-    if is_there() {
-        Deletion::Incomplete
-    } else {
+    if is_gone() {
         Deletion::Done
+    } else {
+        Deletion::Incomplete
     }
 }
 
-/// Opens a file, folder or link with the program that is responsible for it.
-pub fn open(target: &OsStr) -> bool {
+/// Opens a file or folder with the program that is responsible for it.
+pub fn open_path(path: &Path) -> bool {
+    let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    // Without an extension, Windows might start `setup.exe` instead of opening `setup`.
+    if !is_dir && path.extension().is_none() {
+        return false;
+    }
+    shell_path(path).is_some_and(|p| open(&OsString::from_wide(&p)))
+}
+
+/// Opens a link with the program that is responsible for it.
+pub fn open_link(link: &str) -> bool {
+    open(OsStr::new(link))
+}
+
+fn open(target: &OsStr) -> bool {
     let target: Vec<u16> = target.encode_wide().chain([0]).collect();
     with_com(|| {
         // SAFETY: the text is zero-terminated and outlives the call, the rest is optional.
@@ -379,10 +540,17 @@ fn shell_path(path: &Path) -> Option<Vec<u16>> {
     } else {
         text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
     };
-    // Dots and spaces at the end would be dropped, and another file would be deleted.
-    let is_odd = Path::new(&plain)
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().ends_with(['.', ' ']));
+    let is_odd = Path::new(&plain).components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_lowercase();
+        let stem = name.split('.').next().unwrap_or_default().trim_end();
+        // Dots and spaces at the end would be dropped, and another file would be meant. Some
+        // names stand for devices.
+        const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
+        let is_port = stem.len() >= 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.chars().count() == 4;
+        name.ends_with(['.', ' ']) || DEVICES.contains(&stem) || is_port
+    });
     let units: Vec<u16> = plain.encode_utf16().collect();
     (!is_odd && units.len() < MAX_PATH - 1).then_some(units)
 }
@@ -635,6 +803,12 @@ mod tests {
         fs::create_dir(root.join("dot")).unwrap();
         let odd = PathBuf::from(format!("{}\\dot.", root.display()));
         fs::create_dir(&odd).unwrap();
+        // So are names of devices.
+        fs::write(root.join("nul"), "x").unwrap();
+        fs::write(root.join("com1.txt"), "x").unwrap();
+        for name in ["nul", "com1.txt"] {
+            assert_eq!(delete(&root.join(name), true, 0), Deletion::Done, "{name}");
+        }
         // The bin does not work for such names. Then nothing may happen at all.
         assert_eq!(delete(&odd, false, 0), Deletion::Incomplete);
         assert_eq!(delete(&odd, true, 0), Deletion::Done);
@@ -681,7 +855,24 @@ mod tests {
     #[test]
     fn link_types() {
         assert!(opens_links("https") && !opens_links("winanalyzer-does-not-exist"));
-        assert!(!open(OsStr::new(r"C:\does\not\exist.winanalyzer")));
+        assert!(!open_path(Path::new(r"C:\does\not\exist.winanalyzer")));
+    }
+
+    #[test]
+    fn programs_are_dangerous() {
+        for name in [
+            "a.exe",
+            "b.BAT",
+            "photo.jpg.lnk",
+            "x.exe. ",
+            "s.msixbundle",
+            "p.py",
+        ] {
+            assert!(is_dangerous(name), "{name}");
+        }
+        for name in ["a.txt", "exe", "film.mp4", "b.jpg", "c.zip"] {
+            assert!(!is_dangerous(name), "{name}");
+        }
     }
 
     #[test]
