@@ -1,6 +1,7 @@
 //! Draws an [`Animation`] with the graphics card.
 
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -13,13 +14,13 @@ use crate::anim::{Animation, BoxInstance, PointInstance};
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SAMPLES: u32 = 4;
 
-const POINT_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+const POINT_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32,
-    4 => Float32, 5 => Float32, 6 => Uint32, 7 => Uint32
+    4 => Float32, 5 => Float32, 6 => Uint32, 7 => Uint32, 8 => Float32x3
 ];
-const BOX_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+const BOX_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32,
-    4 => Float32x3, 5 => Float32x3
+    4 => Float32x3, 5 => Float32x3, 6 => Float32x3, 7 => Float32x3
 ];
 
 /// Color of a file type, the same in the scene and in the side panel.
@@ -51,34 +52,29 @@ pub struct Frame {
     pub padding: u32,
 }
 
-/// Instances of one scene. Uploaded once, then only the [`Frame`] changes.
+/// One scene in the memory of the graphics card. Only the [`Frame`] changes afterwards.
 pub struct Geometry {
-    version: u64,
-    points: Vec<PointInstance>,
-    boxes: Vec<BoxInstance>,
+    points: wgpu::Buffer,
+    boxes: wgpu::Buffer,
+    box_count: u32,
 }
 
 impl Geometry {
-    #[cfg(test)]
-    pub fn version(&self) -> u64 {
-        self.version
+    /// Copies megabytes, so this is best done away from the user interface.
+    pub fn new(device: &wgpu::Device, animation: &Animation) -> Geometry {
+        let buffer = |label, contents| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        };
+        Geometry {
+            points: buffer("points", bytemuck::cast_slice(animation.instances())),
+            boxes: buffer("boxes", bytemuck::cast_slice(animation.boxes())),
+            box_count: animation.boxes().len() as u32,
+        }
     }
-
-    pub fn new(animation: &Animation) -> Arc<Geometry> {
-        Arc::new(Geometry {
-            version: animation.version,
-            points: animation.instances().to_vec(),
-            boxes: animation.boxes().to_vec(),
-        })
-    }
-}
-
-struct Buffers {
-    version: u64,
-    points: wgpu::Buffer,
-    point_count: u32,
-    boxes: wgpu::Buffer,
-    box_count: u32,
 }
 
 pub struct SceneRenderer {
@@ -86,7 +82,6 @@ pub struct SceneRenderer {
     boxes: wgpu::RenderPipeline,
     frame: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    buffers: Option<Buffers>,
     /// Whether the target converts linear to sRGB on its own.
     linear: bool,
 }
@@ -200,18 +195,11 @@ impl SceneRenderer {
             boxes,
             frame,
             bind_group,
-            buffers: None,
             linear: format.is_srgb(),
         }
     }
 
-    fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        geometry: &Geometry,
-        mut frame: Frame,
-    ) {
+    fn prepare(&self, queue: &wgpu::Queue, mut frame: Frame) {
         frame.colors = FileType::ALL.map(|t| {
             let [r, g, b] = color(t).map(|c| {
                 let c = f32::from(c) / 255.0;
@@ -220,36 +208,21 @@ impl SceneRenderer {
             [r, g, b, 1.0]
         });
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
-        if self.buffers.as_ref().map(|b| b.version) != Some(geometry.version) {
-            let buffer = |label, contents| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-            };
-            self.buffers = Some(Buffers {
-                version: geometry.version,
-                points: buffer("points", bytemuck::cast_slice(&geometry.points)),
-                point_count: geometry.points.len() as u32,
-                boxes: buffer("boxes", bytemuck::cast_slice(&geometry.boxes)),
-                box_count: geometry.boxes.len() as u32,
-            });
-        }
     }
 
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(buffers) = &self.buffers else { return };
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, geometry: &Geometry, visible: &[Range<u32>]) {
         pass.set_bind_group(0, &self.bind_group, &[]);
-        if buffers.point_count > 0 {
+        if !visible.is_empty() {
             pass.set_pipeline(&self.points);
-            pass.set_vertex_buffer(0, buffers.points.slice(..));
-            pass.draw(0..4, 0..buffers.point_count);
+            pass.set_vertex_buffer(0, geometry.points.slice(..));
+            for points in visible {
+                pass.draw(0..4, points.clone());
+            }
         }
-        if buffers.box_count > 0 {
+        if geometry.box_count > 0 {
             pass.set_pipeline(&self.boxes);
-            pass.set_vertex_buffer(0, buffers.boxes.slice(..));
-            pass.draw(0..24, 0..buffers.box_count);
+            pass.set_vertex_buffer(0, geometry.boxes.slice(..));
+            pass.draw(0..24, 0..geometry.box_count);
         }
     }
 }
@@ -257,20 +230,22 @@ impl SceneRenderer {
 /// Hands one frame to egui.
 pub struct ScenePaint {
     pub geometry: Arc<Geometry>,
+    /// The points in view.
+    pub visible: Vec<Range<u32>>,
     pub frame: Frame,
 }
 
 impl CallbackTrait for ScenePaint {
     fn prepare(
         &self,
-        device: &wgpu::Device,
+        _device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen: &ScreenDescriptor,
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(renderer) = resources.get_mut::<SceneRenderer>() {
-            renderer.prepare(device, queue, &self.geometry, self.frame);
+        if let Some(renderer) = resources.get::<SceneRenderer>() {
+            renderer.prepare(queue, self.frame);
         }
         Vec::new()
     }
@@ -282,7 +257,7 @@ impl CallbackTrait for ScenePaint {
         resources: &CallbackResources,
     ) {
         if let Some(renderer) = resources.get::<SceneRenderer>() {
-            renderer.draw(pass);
+            renderer.draw(pass, &self.geometry, &self.visible);
         }
     }
 }
@@ -296,8 +271,9 @@ mod tests {
 
     const SIZE: u32 = 256;
 
-    /// Renders one file inside the root box and returns the pixels, or `None` without a GPU.
-    fn draw(highlight: u32) -> Option<Vec<[u8; 4]>> {
+    /// Renders one file inside the root box. Returns the pixels and where the file should be, or
+    /// `None` without a GPU.
+    fn draw(highlight: u32, moving: bool) -> Option<(Vec<[u8; 4]>, [f64; 2])> {
         let mut tree = Tree::new(std::path::Path::new("root"));
         let mut batch = DirBatch::new();
         let name: Vec<u16> = "film.mp4".encode_utf16().collect();
@@ -319,6 +295,19 @@ mod tests {
             source: None,
         };
         animation.retarget(Arc::clone(&scene), 0.0, &still);
+        let mut now = 1.0;
+        if moving {
+            // Send the point away and call it back halfway, so that it has some speed.
+            let motion = Motion {
+                duration: 1.0,
+                ..still
+            };
+            let mut away = (*scene).clone();
+            away.points[0].pos = [-30.0, 5.0, 20.0];
+            animation.retarget(Arc::new(away), 1.0, &motion);
+            animation.retarget(Arc::clone(&scene), 1.5, &motion);
+            now = 1.8;
+        }
         let mut camera = Camera::new(Pose::SOLID);
         camera.size = [f64::from(SIZE); 2];
         camera.frame(scene.boxes[0].center, scene.boxes[0].half, 0.0, 0.0);
@@ -329,18 +318,19 @@ mod tests {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).ok()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut renderer = SceneRenderer::new(&device, format);
+        let renderer = SceneRenderer::new(&device, format);
         let frame = Frame {
             matrix: camera.matrix(animation.origin, animation.scale),
             canvas: [SIZE as f32; 2],
             point_scale: SIZE as f32 / 2.0 / (camera.pose.fov as f32 / 2.0).tan(),
-            time: 1.0,
+            time: (now - animation.started) as f32,
             duration: animation.duration,
             pixel: 1.0,
             highlight,
             ..Frame::zeroed()
         };
-        renderer.prepare(&device, &queue, &Geometry::new(&animation), frame);
+        let geometry = Geometry::new(&device, &animation);
+        renderer.prepare(&queue, frame);
 
         let texture = |format, samples, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -391,7 +381,8 @@ mod tests {
                 }),
                 ..Default::default()
             });
-            renderer.draw(&mut pass);
+            let all = 0..animation.instances().len() as u32;
+            renderer.draw(&mut pass, &geometry, &[all]);
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
@@ -411,12 +402,13 @@ mod tests {
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let bytes = output.slice(..).get_mapped_range().unwrap().to_vec();
-        Some(bytemuck::cast_slice(&bytes).to_vec())
+        let place = camera.project(animation.point_at(0, now).0).unwrap();
+        Some((bytemuck::cast_slice(&bytes).to_vec(), [place.x, place.y]))
     }
 
     #[test]
     fn points_and_boxes_are_drawn() {
-        let Some(pixels) = draw(FileType::COUNT as u32) else {
+        let Some((pixels, _)) = draw(FileType::COUNT as u32, false) else {
             eprintln!("skipped: no graphics adapter");
             return;
         };
@@ -432,11 +424,32 @@ mod tests {
 
     #[test]
     fn other_types_fade_when_one_is_highlighted() {
-        let Some(pixels) = draw(FileType::Audio as u32) else {
+        let Some((pixels, _)) = draw(FileType::Audio as u32, false) else {
             eprintln!("skipped: no graphics adapter");
             return;
         };
         assert!(!pixels.iter().any(|p| p[0] > 180 && p[1] < 100));
         assert!(pixels.iter().any(|p| p[0] > 35 && p[1] < 25 && p[2] > 15));
+    }
+
+    /// The shader and `Animation::point_at` have to agree, or the pointer misses its target.
+    #[test]
+    fn moving_point_is_drawn_where_it_is_expected() {
+        let Some((pixels, expected)) = draw(FileType::COUNT as u32, true) else {
+            eprintln!("skipped: no graphics adapter");
+            return;
+        };
+        let (mut sum, mut count) = ([0.0; 2], 0.0);
+        for (i, p) in pixels.iter().enumerate() {
+            if p[0] > 150 && p[1] < 100 {
+                sum[0] += (i as u32 % SIZE) as f64 + 0.5;
+                sum[1] += (i as u32 / SIZE) as f64 + 0.5;
+                count += 1.0;
+            }
+        }
+        assert!(count > 10.0);
+        let found = sum.map(|s| s / count);
+        let off = (found[0] - expected[0]).hypot(found[1] - expected[1]);
+        assert!(off < 1.5, "found at {found:?}, expected at {expected:?}");
     }
 }

@@ -2,16 +2,19 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
-use eframe::egui_wgpu;
+use eframe::egui_wgpu::{self, wgpu::Device};
 use winanalyzer_core::{
     FileType, LabelText, NodeId, PointKey, Scene, SceneBox, Tree, View, animations_enabled,
 };
 
 use crate::anim::{Animation, Disc, Motion, is_other_world};
 use crate::camera::{Camera, Plane, Pose};
+use crate::cull::Window;
 use crate::quality::{self, Quality};
 use crate::render::{Frame, Geometry, ScenePaint, color};
 use crate::shell;
@@ -86,8 +89,13 @@ pub struct Analysis {
     root: PathBuf,
     worker: Worker,
     info: Option<Info>,
-    animation: Animation,
-    geometry: Arc<Geometry>,
+    device: Option<Device>,
+    animation: Arc<Animation>,
+    geometry: Option<Arc<Geometry>>,
+    /// The next scene while it is being prepared, and what comes after it.
+    staging: Option<(Plan, Receiver<Staged>)>,
+    waiting: Option<(Arc<Scene>, bool)>,
+    last_pick: f64,
     camera: Camera,
     view: View,
     flat: bool,
@@ -127,14 +135,18 @@ pub struct Analysis {
 }
 
 impl Analysis {
-    pub fn new(ctx: &egui::Context, root: PathBuf) -> Analysis {
-        let animation = Animation::new();
+    /// Without a device, nothing is drawn.
+    pub fn new(ctx: &egui::Context, device: Option<Device>, root: PathBuf) -> Analysis {
         Analysis {
             worker: start_worker(ctx, &root, FIRST),
             root,
             info: None,
-            geometry: Geometry::new(&animation),
-            animation,
+            device,
+            animation: Arc::new(Animation::new()),
+            geometry: None,
+            staging: None,
+            waiting: None,
+            last_pick: 0.0,
             camera: Camera::new(Pose::SOLID),
             view: FIRST.view,
             flat: FIRST.flat,
@@ -190,35 +202,53 @@ impl Analysis {
             }
         }
         if let Some(scene) = update.scene {
-            self.show_scene(scene, was_scanning, now);
+            let ended = was_scanning && !self.scanning();
+            let missed = self.waiting.take().is_some_and(|(_, ended)| ended);
+            self.waiting = Some((scene, ended || missed));
         }
+        self.advance_staging(ctx, now);
     }
 
-    fn show_scene(&mut self, scene: Arc<Scene>, was_scanning: bool, now: f64) {
-        let first = self.animation.scene().is_none();
-        let same_folder = self
-            .animation
-            .scene()
-            .is_some_and(|s| s.focus == scene.focus);
-        if self.pending == Some(scene.focus) {
-            self.pending = None;
-        }
-        let scanning = self.scanning();
-        let old = self.animation.scene().cloned();
-        let turned = old
-            .as_ref()
-            .is_some_and(|old| (old.view, old.flat) != (scene.view, scene.flat));
-        let (view, flat) = (scene.view, scene.flat);
-        if let Some(old) = old {
-            let (from, to) = ((old.center, old.size), (scene.center, scene.size));
-            if is_other_world(&old, &scene) {
-                self.camera.rebase(from, to);
-            } else if same_folder {
-                // A scan moves the opened folder around as it finds out about the sizes.
-                self.camera.follow(from, to);
+    /// Prepares the next scene in the background and shows it when it is ready.
+    fn advance_staging(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some((_, receiver)) = &self.staging {
+            match receiver.try_recv() {
+                Ok(staged) => {
+                    let (plan, _) = self.staging.take().expect("checked above");
+                    self.show_staged(&plan, staged);
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.staging = None,
             }
         }
-        let rising = view == View::Tree;
+        let Some((scene, ended)) = self.waiting.take() else {
+            return;
+        };
+        let plan = self.plan(scene, ended);
+        let (sender, receiver) = mpsc::channel();
+        let job = (
+            plan.clone(),
+            Arc::clone(&self.animation),
+            self.device.clone(),
+        );
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let (plan, animation, device) = job;
+            // Nobody listens any more after a rescan or on the way back to the start page.
+            let _ = sender.send(stage(&plan, &animation, device.as_ref(), now));
+            ctx.request_repaint();
+        });
+        self.staging = Some((plan, receiver));
+    }
+
+    /// Decides how to get from the current scene to the next one.
+    fn plan(&self, scene: Arc<Scene>, ended: bool) -> Plan {
+        let old = self.animation.scene();
+        let scanning = self.scanning();
+        let first = old.is_none();
+        let same_folder = old.is_some_and(|old| old.focus == scene.focus);
+        let turned = old.is_some_and(|old| (old.view, old.flat) != (scene.view, scene.flat));
+        let rising = scene.view == View::Tree;
         let still = Motion {
             duration: 0.0,
             spread: 0.0,
@@ -233,9 +263,10 @@ impl Analysis {
                 ..still
             },
             (true, true) => Motion {
-                duration: 1.0,
+                // Longer than the time between two scenes, so that nothing comes to a halt.
+                duration: 1.4,
                 spread: 1.0,
-                source: Some(disc(view, flat)),
+                source: Some(disc(scene.view, scene.flat)),
                 ..still
             },
             (true, false) => Motion {
@@ -245,22 +276,45 @@ impl Analysis {
                 ..still
             },
         };
-        self.animation.retarget(scene, now, &motion);
-        self.geometry = Geometry::new(&self.animation);
-        if turned || first {
-            self.camera.turn_to(pose(view, flat));
+        Plan {
+            // The tree starts as a bare trunk and gets larger with every folder found.
+            growing: scanning && same_folder && rising,
+            scene,
+            motion,
+            first,
+            same_folder,
+            turned,
+            ended,
+        }
+    }
+
+    fn show_staged(&mut self, plan: &Plan, staged: Staged) {
+        let scene = &plan.scene;
+        if self.pending == Some(scene.focus) {
+            self.pending = None;
+        }
+        if let Some(old) = self.animation.scene() {
+            let (from, to) = ((old.center, old.size), (scene.center, scene.size));
+            if is_other_world(old, scene) {
+                self.camera.rebase(from, to);
+            } else if plan.same_folder {
+                // A scan moves the opened folder around as it finds out about the sizes.
+                self.camera.follow(from, to);
+            }
+        }
+        self.animation = staged.animation;
+        self.geometry = staged.geometry;
+        if plan.turned || plan.first {
+            self.camera.turn_to(pose(scene.view, scene.flat));
             self.moved = false;
         }
-        // The tree starts as a bare trunk and gets larger with every folder found.
-        let growing = scanning && same_folder && view == View::Tree && !self.moved;
-        if growing
-            || turned
-            || (self.follow && !same_folder)
-            || first
-            || (was_scanning && !scanning && !self.moved)
+        if plan.turned
+            || plan.first
+            || (self.follow && !plan.same_folder)
+            || ((plan.growing || plan.ended) && !self.moved)
         {
             self.reframe = true;
-            self.snap |= first;
+            self.snap |= plan.first;
         }
     }
 
@@ -340,6 +394,12 @@ impl Analysis {
         self.highlight = (self.highlight != Some(t)).then_some(t);
     }
 
+    /// Whether there is a scene and no other one on its way.
+    #[cfg(test)]
+    fn is_settled(&self) -> bool {
+        self.animation.scene().is_some() && self.staging.is_none() && self.waiting.is_none()
+    }
+
     /// The camera follows once the new scene arrives.
     fn arrange(&mut self, view: View, flat: bool) {
         self.view = view;
@@ -358,7 +418,11 @@ impl Analysis {
     fn rescan(&mut self, ctx: &egui::Context) {
         self.worker = start_worker(ctx, &self.root, self.arrangement());
         self.info = None;
-        self.animation = Animation::new();
+        self.animation = Arc::new(Animation::new());
+        self.geometry = None;
+        self.staging = None;
+        self.waiting = None;
+        self.hover = None;
         self.selected = None;
         self.set_search(String::new());
         self.hover = None;
@@ -463,11 +527,35 @@ impl Analysis {
         }
     }
 
+    fn matrix(&self) -> [[f32; 4]; 4] {
+        self.camera
+            .matrix(self.animation.origin, self.animation.scale)
+    }
+
     /// The point under the pointer that is closest to the viewer.
     fn pick(&self, at: Vec2, now: f64) -> Option<usize> {
+        const LARGEST: f64 = 17.0;
+        const TOLERANCE: f64 = 3.0;
         let scene = self.animation.scene()?;
+        let [width, height] = self.camera.size;
+        let around = |sign: f64| {
+            let reach = sign * (LARGEST + TOLERANCE);
+            [
+                ((f64::from(at.x) + reach) / width * 2.0 - 1.0) as f32,
+                (1.0 - (f64::from(at.y) - reach) / height * 2.0) as f32,
+            ]
+        };
+        let window = Window {
+            min: around(-1.0),
+            max: around(1.0),
+        };
         let mut best: Option<(f64, usize)> = None;
-        for (i, p) in scene.points.iter().enumerate() {
+        let candidates = self.animation.points_within(&self.matrix(), &window, now);
+        for i in candidates.into_iter().flatten().map(|i| i as usize) {
+            // Behind the points of the scene are those on their way out.
+            let Some(p) = scene.points.get(i) else {
+                break;
+            };
             if self.highlight.is_some_and(|t| t != p.file_type) {
                 continue;
             }
@@ -475,7 +563,7 @@ impl Analysis {
             let Some(s) = self.camera.project(pos) else {
                 continue;
             };
-            let reach = (radius * s.scale).clamp(0.85, 17.0) + 3.0;
+            let reach = (radius * s.scale).clamp(0.85, LARGEST) + TOLERANCE;
             let distance = (s.x - f64::from(at.x)).hypot(s.y - f64::from(at.y));
             // Among small points that overlap, prefer the one closest to the pointer.
             let rank = s.depth + self.camera.pose.span * distance / reach * 0.05;
@@ -512,18 +600,24 @@ impl Analysis {
         }
         self.navigate(ui, &response, rect.min);
 
-        if self.animation.scene().is_some() {
+        if let Some(geometry) = &self.geometry {
             let pixel = ui.ctx().pixels_per_point();
             let fov = self.camera.pose.fov;
             let canvas = [rect.width() * pixel, rect.height() * pixel];
             // The shader divides by a depth that is measured in units of `scale` too.
             let point_scale = f64::from(canvas[1]) / 2.0 / (fov / 2.0).tan();
+            let matrix = self.matrix();
+            // Points just outside of the canvas can reach into it.
+            let edge = [40.0 / rect.width(), 40.0 / rect.height()];
+            let window = Window {
+                min: edge.map(|e| -1.0 - e),
+                max: edge.map(|e| 1.0 + e),
+            };
             let paint = ScenePaint {
-                geometry: Arc::clone(&self.geometry),
+                geometry: Arc::clone(geometry),
+                visible: self.animation.points_within(&matrix, &window, now),
                 frame: Frame {
-                    matrix: self
-                        .camera
-                        .matrix(self.animation.origin, self.animation.scale),
+                    matrix,
                     colors: Default::default(),
                     canvas,
                     point_scale: point_scale as f32,
@@ -586,6 +680,11 @@ impl Analysis {
         response: &egui::Response,
         now: f64,
     ) {
+        // While points fly around there is not much to aim at, and the search takes longer.
+        if self.animate && self.animation.is_moving(now) && now - self.last_pick < 0.1 {
+            return;
+        }
+        self.last_pick = now;
         let pointer = response.hover_pos().filter(|_| !response.dragged());
         let point = pointer.and_then(|p| self.pick(p - rect.min, now));
         let key = point.and_then(|i| Some(self.animation.scene()?.points[i].key));
@@ -940,6 +1039,35 @@ impl Analysis {
     }
 }
 
+/// How to get from one scene to the next.
+#[derive(Clone)]
+struct Plan {
+    scene: Arc<Scene>,
+    motion: Motion,
+    first: bool,
+    same_folder: bool,
+    turned: bool,
+    growing: bool,
+    /// The scan is over and folders are sorted by size now.
+    ended: bool,
+}
+
+/// A scene that is ready to be shown.
+struct Staged {
+    animation: Arc<Animation>,
+    geometry: Option<Arc<Geometry>>,
+}
+
+/// Matches up 100,000 points and uploads them, which would take too long between two frames.
+fn stage(plan: &Plan, current: &Animation, device: Option<&Device>, now: f64) -> Staged {
+    let mut animation = current.clone();
+    animation.retarget(Arc::clone(&plan.scene), now, &plan.motion);
+    Staged {
+        geometry: device.map(|d| Arc::new(Geometry::new(d, &animation))),
+        animation: Arc::new(animation),
+    }
+}
+
 fn start_worker(ctx: &egui::Context, root: &std::path::Path, how: Arrangement) -> Worker {
     let ctx = ctx.clone();
     Worker::start(root.to_owned(), how, move || ctx.request_repaint())
@@ -1118,7 +1246,7 @@ mod tests {
 
         fn with_folder(folder: tempfile::TempDir, path: &std::path::Path) -> Harness {
             let ctx = egui::Context::default();
-            let mut app = Analysis::new(&ctx, path.to_owned());
+            let mut app = Analysis::new(&ctx, None, path.to_owned());
             app.animate = false;
             let mut harness = Harness {
                 app,
@@ -1127,7 +1255,7 @@ mod tests {
                 copied: None,
                 _folder: folder,
             };
-            harness.until(|app| !app.scanning() && app.animation.scene().is_some());
+            harness.until(|app| !app.scanning() && app.is_settled());
             harness.frame(vec![]);
             harness
         }
@@ -1185,6 +1313,13 @@ mod tests {
                     modifiers: Default::default(),
                 }]);
             }
+        }
+
+        /// Shows a scene that does not come from the worker.
+        fn show(&mut self, scene: Arc<Scene>, now: f64) {
+            let plan = self.app.plan(scene, !self.app.scanning());
+            let staged = stage(&plan, &self.app.animation, None, now);
+            self.app.show_staged(&plan, staged);
         }
 
         fn right_click(&mut self, at: Pos2) {
@@ -1521,7 +1656,7 @@ mod tests {
         for flat in [false, true] {
             let windows = std::path::Path::new(r"C:\Windows");
             let ctx = egui::Context::default();
-            let mut app = Analysis::new(&ctx, windows.to_owned());
+            let mut app = Analysis::new(&ctx, None, windows.to_owned());
             app.animate = false;
             app.arrange(View::Tree, flat);
             let mut h = Harness {
@@ -1683,12 +1818,12 @@ mod tests {
                         Arc::new(layout(&tree, dir, &options))
                     };
                     h.app.info.as_mut().unwrap().state = State::Scanning;
-                    h.app.show_scene(scene(false), true, 0.0);
+                    h.show(scene(false), 0.0);
                     h.frame(vec![]);
                     h.frame(vec![]);
                     h.app.moved = moved;
                     h.app.info.as_mut().unwrap().state = State::Done;
-                    h.app.show_scene(scene(true), true, 0.0);
+                    h.show(scene(true), 0.0);
                     h.frame(vec![]);
                     h.frame(vec![]);
                     let scene = h.app.animation.scene().unwrap();
@@ -1721,13 +1856,13 @@ mod tests {
         };
         let scene = Arc::new(layout_tree(&tree, Tree::ROOT, &options));
         h.app.info.as_mut().unwrap().state = State::Scanning;
-        h.app.show_scene(scene.clone(), true, 0.0);
+        h.show(scene.clone(), 0.0);
         h.frame(vec![]);
         // Directly instead of by mouse: the worker does not know the folders of this scene.
         h.app.camera.goal.span *= 0.5;
         h.app.moved = true;
         let goal = h.app.camera.goal;
-        h.app.show_scene(scene, true, 1.0);
+        h.show(scene, 1.0);
         h.frame(vec![]);
         assert!((h.app.camera.goal.span / goal.span - 1.0).abs() < 1e-6);
     }
@@ -1749,11 +1884,11 @@ mod tests {
     #[test]
     fn rescan_shows_what_changed() {
         let mut h = Harness::new();
-        let before = h.app.geometry.version();
+        let before = Arc::clone(&h.app.animation);
         let ctx = h.ctx.clone();
         h.app.rescan(&ctx);
-        h.until(|app| !app.scanning() && app.animation.scene().is_some());
-        assert!(h.app.geometry.version() > before);
+        h.until(|app| !app.scanning() && app.is_settled());
+        assert!(!Arc::ptr_eq(&h.app.animation, &before));
         assert!(h.app.hover.is_none());
     }
 
@@ -1768,7 +1903,9 @@ mod tests {
             rising: false,
             source: None,
         };
-        h.app.animation.retarget(scene.clone(), now, &motion);
+        let mut animation = (*h.app.animation).clone();
+        animation.retarget(scene.clone(), now, &motion);
+        h.app.animation = Arc::new(animation);
         let found = scene.points.iter().any(|p| {
             let at = h.app.camera.project(p.pos).unwrap();
             h.point_at(pos2(at.x as f32, at.y as f32));

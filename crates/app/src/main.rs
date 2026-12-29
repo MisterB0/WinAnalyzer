@@ -5,6 +5,7 @@
 mod analysis;
 mod anim;
 mod camera;
+mod cull;
 mod quality;
 mod render;
 mod shell;

@@ -209,7 +209,10 @@ fn run(root: &Path, shared: &Shared) {
     let mut publisher = Publisher::new(shared, root);
     let result = scan(
         root,
-        &ScanOptions::default(),
+        &ScanOptions {
+            background: true,
+            ..ScanOptions::default()
+        },
         &shared.cancel,
         &mut |tree, stats| {
             if shared.cancel.load(Ordering::Relaxed) || stats.complete {
@@ -356,7 +359,9 @@ impl<'a> Publisher<'a> {
                 View::Cloud => layout_cloud,
                 View::Tree => layout_tree,
             };
-            update.scene = Some(Arc::new(layout(tree, focus, &options)));
+            let mut scene = layout(tree, focus, &options);
+            scene.sort_points();
+            update.scene = Some(Arc::new(scene));
             self.last_scene = Some(Instant::now());
         }
         self.focus = focus;

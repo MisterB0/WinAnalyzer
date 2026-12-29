@@ -24,6 +24,26 @@ pub struct ViewOptions {
     pub now: u32,
 }
 
+impl Scene {
+    /// Puts points that are close to each other next to each other in the list.
+    pub fn sort_points(&mut self) {
+        let (center, size) = (self.center, self.size);
+        self.points.sort_by_cached_key(|p| {
+            let cell = |i: usize| {
+                let share = ((p.pos[i] - center[i]) / size + 1.0) / 2.0;
+                (share.clamp(0.0, 1.0) * 1023.0) as u32
+            };
+            // Interleaved bits: numbers that agree in their first bits are in the same octant.
+            spread_bits(cell(0)) | spread_bits(cell(1)) << 1 | spread_bits(cell(2)) << 2
+        });
+    }
+}
+
+/// Leaves two empty bits after each of the lowest ten.
+fn spread_bits(n: u32) -> u32 {
+    (0..10).fold(0, |out, i| out | (n >> i & 1) << (3 * i))
+}
+
 /// Identifies a point across scenes, so that it can move from its old to its new place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PointKey {

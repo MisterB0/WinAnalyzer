@@ -15,6 +15,7 @@ use winanalyzer_core::{
 fn scan_with(root: &Path, threads: usize) -> Result<ScanResult, ScanError> {
     let options = ScanOptions {
         threads: NonZeroUsize::new(threads).unwrap(),
+        background: true,
     };
     scan(root, &options, &AtomicBool::new(false), &mut |_, _| None)
 }
@@ -123,6 +124,7 @@ fn cancel_returns_partial_result() {
     let started = Instant::now();
     let options = ScanOptions {
         threads: NonZeroUsize::new(4).unwrap(),
+        background: true,
     };
     let result = scan(tmp.path(), &options, &cancel, &mut |_, _| {
         cancel.store(true, Ordering::Relaxed);
@@ -147,6 +149,7 @@ fn requested_folder_is_read_first() {
     for wanted in ["d00", "d59"] {
         let options = ScanOptions {
             threads: NonZeroUsize::MIN,
+            background: true,
         };
         let never = AtomicBool::new(false);
         let tree = scan(tmp.path(), &options, &never, &mut |tree, _| {

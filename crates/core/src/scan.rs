@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
 use crate::queue::{Job, JobQueue};
 use crate::tree::{NodeId, Tree};
-use crate::win::DirReader;
+use crate::win::{DirReader, lower_thread_priority};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
@@ -26,6 +26,8 @@ const MAX_THREADS: usize = 256;
 pub struct ScanOptions {
     /// Number of reader threads. Values above 256 are treated as 256.
     pub threads: NonZeroUsize,
+    /// Leave computing time to other threads, such as a user interface.
+    pub background: bool,
 }
 
 impl Default for ScanOptions {
@@ -33,6 +35,7 @@ impl Default for ScanOptions {
         const MAX: NonZeroUsize = NonZeroUsize::new(16).unwrap();
         ScanOptions {
             threads: thread::available_parallelism().map_or(NonZeroUsize::MIN, |n| n.min(MAX)),
+            background: false,
         }
     }
 }
@@ -129,6 +132,9 @@ pub fn scan(
             let sender = sender.clone();
             let queue = &queue;
             let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                if options.background {
+                    lower_thread_priority();
+                }
                 let mut reader = DirReader::new();
                 while let Some(job) = queue.pop() {
                     let mut batch = DirBatch::new();

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use eframe::egui;
+use eframe::egui_wgpu::wgpu::Device;
 
 use crate::analysis::Analysis;
 use crate::render::SceneRenderer;
@@ -10,6 +11,8 @@ use crate::start::Start;
 use crate::style;
 
 pub struct App {
+    /// `None` in tests, which do not draw.
+    device: Option<Device>,
     page: Page,
 }
 
@@ -23,25 +26,30 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, root: Option<PathBuf>) -> Result<App, String> {
         let state = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
         SceneRenderer::install(state);
-        Ok(App::with_context(&cc.egui_ctx, root))
+        Ok(App::with_context(
+            &cc.egui_ctx,
+            Some(state.device.clone()),
+            root,
+        ))
     }
 
     /// Everything except for the graphics card.
-    fn with_context(ctx: &egui::Context, root: Option<PathBuf>) -> App {
+    fn with_context(ctx: &egui::Context, device: Option<Device>, root: Option<PathBuf>) -> App {
         style::apply(ctx);
         App {
             page: match root {
-                Some(root) => Page::Analysis(Box::new(Analysis::new(ctx, root))),
+                Some(root) => Page::Analysis(Box::new(Analysis::new(ctx, device.clone(), root))),
                 None => Page::Start(Start::new(ctx)),
             },
+            device,
         }
     }
 
     fn show(&mut self, ui: &mut egui::Ui, window: Option<&eframe::Frame>) {
         let next = match &mut self.page {
-            Page::Start(start) => start
-                .show(ui, window)
-                .map(|root| Page::Analysis(Box::new(Analysis::new(ui.ctx(), root)))),
+            Page::Start(start) => start.show(ui, window).map(|root| {
+                Page::Analysis(Box::new(Analysis::new(ui.ctx(), self.device.clone(), root)))
+            }),
             Page::Analysis(analysis) => {
                 analysis.show(ui).then(|| Page::Start(Start::new(ui.ctx())))
             }
@@ -95,7 +103,7 @@ mod tests {
     #[test]
     fn choosing_a_drive_and_going_back() {
         let ctx = egui::Context::default();
-        let mut app = App::with_context(&ctx, None);
+        let mut app = App::with_context(&ctx, None, None);
         let deadline = Instant::now() + Duration::from_secs(10);
         // The first drive is in the middle of the page, below the headline.
         while matches!(app.page, Page::Start(_)) {

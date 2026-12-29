@@ -18,9 +18,17 @@ struct Frame {
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 
-fn eased(delay: f32) -> f32 {
-    let t = clamp((frame.time - delay) / frame.duration, 0.0, 1.0);
+fn progress(delay: f32) -> f32 {
+    return clamp((frame.time - delay) / frame.duration, 0.0, 1.0);
+}
+
+fn ease(t: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
+}
+
+// How much of the initial speed is still felt, in seconds.
+fn carry(t: f32) -> f32 {
+    return t * (1.0 - t) * (1.0 - t) * frame.duration;
 }
 
 struct PointIn {
@@ -32,6 +40,7 @@ struct PointIn {
     @location(5) seed: f32,
     @location(6) file_type: u32,
     @location(7) dimmed: u32,
+    @location(8) velocity: vec3<f32>,
 };
 
 struct PointOut {
@@ -40,14 +49,15 @@ struct PointOut {
     @location(1) @interpolate(flat) color: vec3<f32>,
 };
 
-// Must match Animation::point_at.
+// Must match Animation::local_point.
 @vertex
 fn point_vertex(@builtin(vertex_index) vertex: u32, p: PointIn) -> PointOut {
-    let t = eased(p.delay);
-    let bend = sin(3.14159265 * t) * 0.13 * distance(p.from_pos, p.to_pos);
+    let t = progress(p.delay);
+    let wave = sin(3.14159265 * t);
+    let bend = wave * wave * 0.13 * distance(p.from_pos, p.to_pos);
     let direction = vec3(sin(p.seed * 6.0), cos(p.seed * 17.0), sin(p.seed * 31.0));
-    let center = mix(p.from_pos, p.to_pos, t) + direction * bend;
-    let radius = mix(p.from_radius, p.to_radius, t);
+    let center = mix(p.from_pos, p.to_pos, ease(t)) + direction * bend + p.velocity * carry(t);
+    let radius = mix(p.from_radius, p.to_radius, ease(t));
 
     var out: PointOut;
     var clip = frame.matrix * vec4(center, 1.0);
@@ -82,6 +92,8 @@ struct BoxIn {
     @location(3) to_brightness: f32,
     @location(4) from_half: vec3<f32>,
     @location(5) to_half: vec3<f32>,
+    @location(6) center_velocity: vec3<f32>,
+    @location(7) half_velocity: vec3<f32>,
 };
 
 struct BoxOut {
@@ -103,12 +115,12 @@ fn box_vertex(@builtin(vertex_index) vertex: u32, b: BoxIn) -> BoxOut {
     } else if axis == 2u {
         corner = vec3(first, second, along);
     }
-    let t = eased(0.0);
-    let center = mix(b.from_center, b.to_center, t);
-    let half = mix(b.from_half, b.to_half, t);
+    let t = progress(0.0);
+    let center = mix(b.from_center, b.to_center, ease(t)) + b.center_velocity * carry(t);
+    let half = mix(b.from_half, b.to_half, ease(t)) + b.half_velocity * carry(t);
     var out: BoxOut;
     out.position = frame.matrix * vec4(center + corner * half, 1.0);
-    out.brightness = mix(b.from_brightness, b.to_brightness, t);
+    out.brightness = mix(b.from_brightness, b.to_brightness, ease(t));
     return out;
 }
 

@@ -21,6 +21,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
@@ -229,6 +232,13 @@ pub fn volume_used(path: &Path) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(total.saturating_sub(free))
+}
+
+/// Lets other threads go first when there is not enough computing time for all.
+pub(crate) fn lower_thread_priority() {
+    // Without success, the scan competes with the user interface, but still works.
+    // SAFETY: the handle of the current thread is always valid.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
 /// Whether the user wants animations ("Animation effects" in the Windows settings).

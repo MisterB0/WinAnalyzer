@@ -4,11 +4,13 @@
 //! The shader evaluates the same motion as [`Animation::point_at`].
 
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use winanalyzer_core::{NodeId, PointKey, Scene, View};
+
+use crate::cull::{Blocks, Window};
 
 /// One point as the graphics card sees it.
 #[repr(C)]
@@ -24,6 +26,23 @@ pub struct PointInstance {
     pub seed: f32,
     pub file_type: u32,
     pub dimmed: u32,
+    /// Speed at the start, per second. Lets a point change its course without stopping.
+    pub velocity: [f32; 3],
+}
+
+impl PointInstance {
+    /// How far a point can get away from the straight line, at most.
+    pub fn detour(&self, duration: f32) -> f32 {
+        let speed = self.velocity.map(f32::abs).into_iter().sum::<f32>();
+        BEND * self.distance() * 1.8 + speed * duration * 0.15
+    }
+
+    fn distance(&self) -> f32 {
+        (0..3)
+            .map(|i| (self.to[i] - self.from[i]).powi(2))
+            .sum::<f32>()
+            .sqrt()
+    }
 }
 
 #[repr(C)]
@@ -35,6 +54,8 @@ pub struct BoxInstance {
     pub to_brightness: f32,
     pub from_half: [f32; 3],
     pub to_half: [f32; 3],
+    pub center_velocity: [f32; 3],
+    pub half_velocity: [f32; 3],
 }
 
 /// Where new points come from while scanning. Relative to the opened folder's size.
@@ -60,18 +81,20 @@ pub struct Motion {
 
 type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IdHasher>>;
 
-static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+/// Height of the arc in which points fly, relative to the distance.
+const BEND: f32 = 0.13;
 
+#[derive(Clone)]
 pub struct Animation {
     pub origin: [f64; 3],
     pub scale: f64,
-    /// Different for every scene, also across animations. Tells the renderer what is new.
-    pub version: u64,
     pub started: f64,
     pub duration: f32,
     scene: Option<Arc<Scene>>,
     points: Vec<PointInstance>,
     boxes: Vec<BoxInstance>,
+    /// Set aside so that only visible points are drawn.
+    blocks: Blocks,
     end: f64,
 }
 
@@ -80,12 +103,12 @@ impl Animation {
         Animation {
             origin: [0.0; 3],
             scale: 1.0,
-            version: 0,
             started: 0.0,
             duration: 1.0,
             scene: None,
             points: Vec::new(),
             boxes: Vec::new(),
+            blocks: Blocks::default(),
             end: 0.0,
         }
     }
@@ -111,32 +134,58 @@ impl Animation {
     /// Position in the world and radius.
     pub fn point_at(&self, index: usize, now: f64) -> ([f64; 3], f64) {
         let p = &self.points[index];
-        let t = self.eased(now, p.delay);
-        let distance = (0..3)
-            .map(|i| (p.to[i] - p.from[i]).powi(2))
-            .sum::<f32>()
-            .sqrt();
-        let bend = (std::f32::consts::PI * t).sin() * 0.13 * distance;
+        let (local, radius) = self.local_point(p, now);
+        (self.to_world(local), f64::from(radius) * self.scale)
+    }
+
+    /// Must match `point_vertex` in the shader.
+    fn local_point(&self, p: &PointInstance, now: f64) -> ([f32; 3], f32) {
+        let t = self.progress(now, p.delay);
+        // Most points rest most of the time.
+        if t <= 0.0 {
+            return (p.from, p.from_radius);
+        }
+        if t >= 1.0 {
+            return (p.to, p.to_radius);
+        }
+        let e = ease(t);
+        let wave = (std::f32::consts::PI * t).sin();
+        let bend = wave * wave * BEND * p.distance();
         let direction = [
             (p.seed * 6.0).sin(),
             (p.seed * 17.0).cos(),
             (p.seed * 31.0).sin(),
         ];
-        let local =
-            std::array::from_fn(|i| p.from[i] + (p.to[i] - p.from[i]) * t + direction[i] * bend);
-        let radius = p.from_radius + (p.to_radius - p.from_radius) * t;
-        (self.to_world(local), f64::from(radius) * self.scale)
+        let carry = carry(t) * self.duration;
+        (
+            std::array::from_fn(|i| {
+                p.from[i] + (p.to[i] - p.from[i]) * e + direction[i] * bend + p.velocity[i] * carry
+            }),
+            p.from_radius + (p.to_radius - p.from_radius) * e,
+        )
+    }
+
+    /// Ranges of points that may be seen within a part of the canvas.
+    pub fn points_within(
+        &self,
+        matrix: &[[f32; 4]; 4],
+        window: &Window,
+        now: f64,
+    ) -> Vec<Range<u32>> {
+        self.blocks.within(matrix, window, self.is_moving(now))
     }
 
     /// Center and half size in the world.
     pub fn box_at(&self, index: usize, now: f64) -> ([f64; 3], [f64; 3]) {
         let b = &self.boxes[index];
-        let t = self.eased(now, 0.0);
-        let mix = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-        let half: [f32; 3] = mix(b.from_half, b.to_half);
+        let t = self.progress(now, 0.0);
+        let (e, carry) = (ease(t), carry(t) * self.duration);
+        let mix = |a: [f32; 3], b: [f32; 3], velocity: [f32; 3]| -> [f32; 3] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * e + velocity[i] * carry)
+        };
         (
-            self.to_world(mix(b.from_center, b.to_center)),
-            half.map(|h| f64::from(h) * self.scale),
+            self.to_world(mix(b.from_center, b.to_center, b.center_velocity)),
+            mix(b.from_half, b.to_half, b.half_velocity).map(|h| f64::from(h) * self.scale),
         )
     }
 
@@ -147,6 +196,11 @@ impl Animation {
             std::array::from_fn(|i| ((p[i] - origin[i]) / scale) as f32)
         };
         let length = |v: f64| (v / scale) as f32;
+        // Difference between two moments, as the speed at the later one.
+        const MOMENT: f64 = 0.004;
+        let speed = |now: [f64; 3], before: [f64; 3]| -> [f32; 3] {
+            std::array::from_fn(|i| ((now[i] - before[i]) / MOMENT / scale) as f32)
+        };
 
         let old = self.scene.take();
         // Another view is another world. Carry over the picture instead of world positions.
@@ -181,6 +235,7 @@ impl Animation {
                     seed
                 };
             let mut from_radius = length(p.radius);
+            let mut velocity = [0.0; 3];
             let from = if let Some(&i) = old_index.get(&p.key) {
                 kept[i] = true;
                 let (pos, radius) = self.point_at(i, now);
@@ -192,6 +247,9 @@ impl Animation {
                 } else if motion.source.is_some() {
                     // During a scan the next scene comes before a second wait would be over.
                     delay = 0.0;
+                }
+                if delay == 0.0 {
+                    velocity = speed(pos, self.point_at(i, now - MOMENT).0);
                 }
                 local(pos)
             } else if let Some(disc) = motion.source.filter(|_| !p.dimmed) {
@@ -219,6 +277,7 @@ impl Animation {
                 seed,
                 file_type: p.file_type as u32,
                 dimmed: p.dimmed.into(),
+                velocity,
             });
         }
         if let Some(old) = &old {
@@ -237,6 +296,7 @@ impl Animation {
                     seed: random(p.key),
                     file_type: p.file_type as u32,
                     dimmed: p.dimmed.into(),
+                    velocity: speed(pos, self.point_at(i, now - MOMENT).0),
                 });
             }
         }
@@ -253,9 +313,13 @@ impl Animation {
             } else {
                 0.0
             };
-            let ((center, half), from_brightness) = match old_boxes.get(&b.dir) {
-                Some(&i) => (self.box_at(i, now), self.brightness_at(i, now)),
-                None => ((b.center, b.half), 0.0),
+            let ((center, half), from_brightness, before) = match old_boxes.get(&b.dir) {
+                Some(&i) => (
+                    self.box_at(i, now),
+                    self.brightness_at(i, now),
+                    self.box_at(i, now - MOMENT),
+                ),
+                None => ((b.center, b.half), 0.0, (b.center, b.half)),
             };
             boxes.push(BoxInstance {
                 from_center: local(center),
@@ -264,6 +328,8 @@ impl Animation {
                 to_brightness,
                 from_half: half.map(length),
                 to_half: b.half.map(length),
+                center_velocity: speed(center, before.0),
+                half_velocity: speed(half, before.1),
             });
         }
         if let Some((center, half)) = scene.unread {
@@ -273,6 +339,7 @@ impl Animation {
                 .map(|s| s.boxes.len());
             let (from_center, from_half) =
                 old_unread.map_or((center, half), |i| self.box_at(i, now));
+            let before = old_unread.map_or((center, half), |i| self.box_at(i, now - MOMENT));
             boxes.push(BoxInstance {
                 from_center: local(from_center),
                 from_brightness: 0.5,
@@ -280,6 +347,8 @@ impl Animation {
                 to_brightness: 0.5,
                 from_half: from_half.map(length),
                 to_half: half.map(length),
+                center_velocity: speed(from_center, before.0),
+                half_velocity: speed(from_half, before.1),
             });
         }
         if let Some(old) = &old {
@@ -297,16 +366,19 @@ impl Animation {
                     to_brightness: 0.0,
                     from_half: half.map(length),
                     to_half: half.map(length),
+                    center_velocity: [0.0; 3],
+                    half_velocity: [0.0; 3],
                 });
             }
         }
 
+        let duration = motion.duration.max(1e-3);
         *self = Animation {
+            blocks: Blocks::new(&points, scene.points.len(), duration),
             origin,
             scale,
-            version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
             started: now,
-            duration: motion.duration.max(1e-3),
+            duration,
             scene: Some(scene),
             points,
             boxes,
@@ -316,17 +388,27 @@ impl Animation {
 
     fn brightness_at(&self, index: usize, now: f64) -> f32 {
         let b = &self.boxes[index];
-        b.from_brightness + (b.to_brightness - b.from_brightness) * self.eased(now, 0.0)
+        b.from_brightness + (b.to_brightness - b.from_brightness) * ease(self.progress(now, 0.0))
     }
 
-    fn eased(&self, now: f64, delay: f32) -> f32 {
-        let t = (((now - self.started) as f32 - delay) / self.duration).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+    /// From 0 to 1.
+    fn progress(&self, now: f64, delay: f32) -> f32 {
+        (((now - self.started) as f32 - delay) / self.duration).clamp(0.0, 1.0)
     }
 
     fn to_world(&self, p: [f32; 3]) -> [f64; 3] {
         std::array::from_fn(|i| self.origin[i] + f64::from(p[i]) * self.scale)
     }
+}
+
+/// Starts and ends at rest.
+fn ease(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much of the initial speed is still felt. Together with [`ease`] this makes a smooth curve.
+fn carry(t: f32) -> f32 {
+    t * (1.0 - t) * (1.0 - t)
 }
 
 /// Whether positions in the two scenes have nothing to do with each other.
@@ -580,6 +662,46 @@ mod tests {
             let expected = (p.to[1] + 0.5) * 0.8;
             assert!((expected..expected + 0.21).contains(&p.delay));
         }
+    }
+
+    #[test]
+    fn points_do_not_stop_at_every_new_scene() {
+        let t = tree();
+        let root = scene(&t, Tree::ROOT, 1000);
+        let inner = scene(&t, first_dir(&t), 1000);
+        let together = Motion {
+            spread: 0.0,
+            ..MOVE
+        };
+        let mut a = Animation::new();
+        a.retarget(root.clone(), 0.0, &together);
+        a.retarget(inner, 2.0, &together);
+        let speed = |a: &Animation, i: usize, now: f64| {
+            let (p, q) = (a.point_at(i, now - 0.005).0, a.point_at(i, now + 0.005).0);
+            (0..3).map(|k| (q[k] - p[k]).powi(2)).sum::<f64>().sqrt()
+        };
+        let index = |a: &Animation, key| {
+            let scene = a.scene().unwrap();
+            scene.points.iter().position(|p| p.key == key).unwrap()
+        };
+        let fastest = (0..a.scene().unwrap().points.len())
+            .max_by(|&i, &k| speed(&a, i, 2.5).total_cmp(&speed(&a, k, 2.5)))
+            .unwrap();
+        let key = a.scene().unwrap().points[fastest].key;
+        let before = speed(&a, fastest, 2.49);
+        a.retarget(
+            root,
+            2.5,
+            &Motion {
+                source: MOVE.source,
+                ..together
+            },
+        );
+        let after = speed(&a, index(&a, key), 2.51);
+        assert!(
+            before > 0.0 && (after / before - 1.0).abs() < 0.35,
+            "{before} {after}"
+        );
     }
 
     #[test]

@@ -88,7 +88,7 @@ impl Camera {
 
     /// Moves towards the goal. Returns `false` once it has arrived.
     pub fn advance(&mut self, seconds: f64) -> bool {
-        let share = 1.0 - (-seconds * 7.0).exp();
+        let share = 1.0 - (-seconds * 10.0).exp();
         let (pose, goal) = (&mut self.pose, &self.goal);
         for i in 0..3 {
             pose.target[i] += (goal.target[i] - pose.target[i]) * share;
@@ -154,8 +154,11 @@ impl Camera {
     }
 
     pub fn rotate(&mut self, dx: f64, dy: f64) {
-        self.goal.yaw -= dx * 0.006;
-        self.goal.pitch = (self.goal.pitch + dy * 0.006).clamp(-0.3, 1.55);
+        // Without delay: the scene should stick to the pointer.
+        for pose in [&mut self.pose, &mut self.goal] {
+            pose.yaw -= dx * 0.006;
+            pose.pitch = (pose.pitch + dy * 0.006).clamp(-0.3, 1.55);
+        }
     }
 
     /// Moves the picture by the given distance on screen, without delay.
