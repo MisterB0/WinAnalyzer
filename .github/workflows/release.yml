@@ -1,0 +1,28 @@
+name: Release
+
+# Pushing a tag like v0.1.0 prepares a draft. It becomes public only when published by hand.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  RUSTUP_TOOLCHAIN: "1.95"
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.95 --profile minimal
+      - name: Compare tag and version
+        run: |
+          $version = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match version $version" }
+      - run: cargo test --workspace --locked
+      - run: ./scripts/package.ps1
+      - run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/*.zip, dist/*.sha256) --draft --title "WinAnalyzer $env:GITHUB_REF_NAME" --notes-file CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}

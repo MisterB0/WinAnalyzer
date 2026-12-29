@@ -13,6 +13,9 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 rfd = { version = "0.18", default-features = false }
 winanalyzer-core = { path = "../core" }
 
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 tempfile = "3"
 pollster = "0.4"
