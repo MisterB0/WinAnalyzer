@@ -1,0 +1,13 @@
+[package]
+name = "winanalyzer-app"
+description = "Shows what takes up space on a Windows drive as an explorable 3D scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
+winanalyzer-core = { path = "../core" }
