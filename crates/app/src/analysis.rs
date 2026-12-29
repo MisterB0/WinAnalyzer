@@ -1961,6 +1961,7 @@ mod tests {
                     break;
                 }
                 h.wheel(1.0);
+                h.until(|app| app.pending.is_none());
             }
             assert_eq!(h.opened(), "small");
             for _ in 0..60 {
@@ -1968,6 +1969,7 @@ mod tests {
                     break;
                 }
                 h.wheel(-1.0);
+                h.until(|app| app.pending.is_none());
             }
             assert_eq!(h.opened(), top);
         }

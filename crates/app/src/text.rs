@@ -115,8 +115,8 @@ texts! {
 
 pub fn ask(assistant: &str) -> String {
     pick(
-        format!("{assistant} nach sauberer Deinstallation fragen"),
-        format!("Ask {assistant} for a clean uninstall"),
+        format!("Sauber entfernen mit {assistant}"),
+        format!("Remove cleanly with {assistant}"),
     )
 }
 
@@ -311,11 +311,11 @@ pub fn file_type(t: FileType) -> &'static str {
         FileType::Video => pick("Videos", "Videos"),
         FileType::Image => pick("Bilder", "Images"),
         FileType::Game => pick("Spieldaten", "Game data"),
-        FileType::Code => pick("Programme und Code", "Programs and code"),
+        FileType::Code => pick("Programme, Code", "Programs, code"),
         FileType::Document => pick("Dokumente", "Documents"),
         FileType::Audio => pick("Audio", "Audio"),
         FileType::Archive => pick("Archive", "Archives"),
-        FileType::Other => pick("System und Sonstiges", "System and other"),
+        FileType::Other => pick("Sonstiges", "Other"),
     }
 }
 

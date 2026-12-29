@@ -18,6 +18,8 @@ pub struct App {
     page: Page,
     settings: Settings,
     settings_are_open: bool,
+    /// A temporary language and the one from the settings.
+    saved_language: Option<(LanguageChoice, LanguageChoice)>,
 }
 
 enum Page {
@@ -36,17 +38,17 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, Settings::KEY))
             .unwrap_or_default();
-        if let Some(language) = language {
-            settings.language = language;
-        }
+        // Asked for on the command line, so only for now.
+        let saved_language = language.map(|now| {
+            let saved = settings.language;
+            settings.language = now;
+            (now, saved)
+        });
         let state = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
         SceneRenderer::install(state);
-        Ok(App::with_context(
-            &cc.egui_ctx,
-            Some(state.device.clone()),
-            root,
-            settings,
-        ))
+        let mut app = App::with_context(&cc.egui_ctx, Some(state.device.clone()), root, settings);
+        app.saved_language = saved_language;
+        Ok(app)
     }
 
     /// Everything except for the graphics card.
@@ -71,7 +73,18 @@ impl App {
             device,
             settings,
             settings_are_open: false,
+            saved_language: None,
         }
+    }
+
+    fn settings_to_save(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        if let Some((now, saved)) = self.saved_language
+            && settings.language == now
+        {
+            settings.language = saved;
+        }
+        settings
     }
 
     fn show(&mut self, ui: &mut egui::Ui, window: Option<&eframe::Frame>) {
@@ -128,7 +141,7 @@ fn handle(window: &eframe::Frame) -> isize {
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, Settings::KEY, &self.settings);
+        eframe::set_value(storage, Settings::KEY, &self.settings_to_save());
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -223,5 +236,10 @@ mod tests {
             x += 40.0;
         }
         assert_eq!(text::settings(), "Settings");
+        // A choice in the settings lasts, a language from the command line does not.
+        app.saved_language = Some((LanguageChoice::German, LanguageChoice::Windows));
+        assert_eq!(app.settings_to_save().language, LanguageChoice::English);
+        app.settings.language = LanguageChoice::German;
+        assert_eq!(app.settings_to_save().language, LanguageChoice::Windows);
     }
 }

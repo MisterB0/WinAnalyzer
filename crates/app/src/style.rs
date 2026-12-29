@@ -41,6 +41,9 @@ pub fn apply(ctx: &egui::Context) {
         visuals.override_text_color = Some(Color32::WHITE);
         visuals.window_stroke = Stroke::new(1.0, LINE);
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+        // Outlines of checkboxes and text fields.
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+        visuals.widgets.inactive.bg_fill = Color32::BLACK;
         for font in style.text_styles.values_mut() {
             font.size = 15.0;
         }

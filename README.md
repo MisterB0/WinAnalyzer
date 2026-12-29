@@ -12,7 +12,7 @@ WinAnalyzer shows every large file as a point and combines the small ones. The p
 | Cloud | A cluster for each file type, new files in front and old ones behind |
 | Tree | Trunk and branches made of nothing but files. Thicker branches mean more disk space |
 
-All views work in 3D and 2D. The app speaks English and German and follows the display language of Windows.
+All views work in 3D and 2D. The app speaks English and German.
 
 ## Download
 
@@ -29,13 +29,28 @@ Choose a drive or a folder to start. You can also pass one on the command line: 
 | Mouse wheel | Zoom. In boxes and tree, opens the folder under the pointer or closes it again |
 | Drag | Turn in 3D, move in 2D |
 | Drag with the right button | Move |
-| Click on a point, a folder name or a list entry | Open that folder |
-| Right-click | Show in Explorer, copy path |
+| Click on a point, a folder name or a list entry | Go to that folder and select the file |
+| Right-click | Open, show in Explorer, copy path |
 | Click on a file type | Highlight files of that type |
 | Ctrl+F | Search by name |
 | Esc | End the search, or go up one folder |
 
-`--lang en` or `--lang de` overrides the language. If your computer cannot keep up, WinAnalyzer reduces the number of points.
+If your computer cannot keep up, WinAnalyzer reduces the number of points.
+
+### Cleaning up
+
+The panel at the lower right shows the selected file, or the folder you are in, with these buttons:
+
+- **Open** and **In Explorer**
+- **Recycle** moves it to the recycle bin. The space becomes free when you empty the bin.
+- **Delete for good** skips the bin. This cannot be undone, so it takes an extra confirmation.
+- **Remove cleanly with Claude** opens Claude with a prepared question about how to uninstall it properly. In the settings you can choose Claude Code, which can do the work on your PC, or ChatGPT instead, and change the question. WinAnalyzer only opens a link that contains the path and size. Claude shows you the question before you send it. ChatGPT may send it right away.
+
+You always see the full path before anything is deleted. Windows, the program folders and your user folders themselves are protected, and nothing can be deleted while a scan is running.
+
+### Settings
+
+Language (German, English or like Windows), the view at the start, animations, number of points, the question before recycling, and the AI assistant. They are stored in `%APPDATA%\WinAnalyzer`. `--lang en` or `--lang de` sets the language for one start.
 
 ## Command line
 
@@ -72,7 +87,7 @@ Scanning `C:\` with 2.28 million files in 428,000 folders took 9.1 seconds witho
 - Sizes are the space a file occupies on disk. Cloud files that are only available online therefore count as almost nothing, and scanning does not download them.
 - Symlinks and junctions are not followed, so nothing is counted twice through them.
 - Files with several hard links are counted once per link. Folders like `C:\Windows` appear larger than they are.
-- WinAnalyzer only reads. It changes nothing on your drive and makes no network connections of its own.
+- Scanning only reads. Files change only when you delete them in the app, and WinAnalyzer makes no network connections of its own.
 
 ## Building
 
