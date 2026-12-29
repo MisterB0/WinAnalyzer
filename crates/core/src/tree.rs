@@ -177,7 +177,7 @@ impl Tree {
     }
 
     /// The path as UTF-16, built by hand because `PathBuf::push` interprets its argument.
-    pub(crate) fn path_units(&self, id: NodeId) -> Vec<u16> {
+    fn path_units(&self, id: NodeId) -> Vec<u16> {
         let mut chain = vec![id];
         while let Some(parent) = self.parent(chain[chain.len() - 1]) {
             chain.push(parent);
@@ -192,7 +192,7 @@ impl Tree {
         path
     }
 
-    fn name_units(&self, id: NodeId) -> &[u16] {
+    pub(crate) fn name_units(&self, id: NodeId) -> &[u16] {
         let start = self.name_starts[id.index()] as usize;
         &self.names[start..start + usize::from(self.name_lens[id.index()])]
     }
