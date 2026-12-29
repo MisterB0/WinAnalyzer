@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use eframe::egui::{self, Align2, Color32, FontId, Sense, vec2};
-use winanalyzer_core::{Drive, drives};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, vec2};
+use winanalyzer_core::{Drive, drives, read_drive};
 
 use crate::style::{HOVERED, LINE, outlined};
 use crate::text;
@@ -13,26 +13,47 @@ use crate::text;
 const WIDTH: f32 = 560.0;
 
 pub struct Start {
-    drives: Option<Vec<Drive>>,
-    /// Reading the drives can take seconds, so it happens elsewhere.
-    incoming: Receiver<Vec<Drive>>,
+    drives: Vec<Row>,
     /// The folder dialog while it is open.
     dialog: Option<Receiver<Option<PathBuf>>>,
 }
 
+struct Row {
+    path: PathBuf,
+    drive: State,
+    /// Reading a drive can take long, so each has a thread of its own. This way, one that does
+    /// not answer does not hold up the others.
+    incoming: Receiver<Option<Drive>>,
+}
+
+enum State {
+    Loading,
+    Ready(Drive),
+    Unreadable,
+}
+
 impl Start {
     pub fn new(ctx: &egui::Context) -> Start {
+        let row = |path: PathBuf| Row {
+            incoming: {
+                let path = path.clone();
+                in_background(ctx, move || read_drive(&path))
+            },
+            path,
+            drive: State::Loading,
+        };
         Start {
-            drives: None,
-            incoming: in_background(ctx, drives),
+            drives: drives().into_iter().map(row).collect(),
             dialog: None,
         }
     }
 
     /// Returns what the user has chosen.
     pub fn show(&mut self, ui: &mut egui::Ui, window: Option<&eframe::Frame>) -> Option<PathBuf> {
-        if let Ok(drives) = self.incoming.try_recv() {
-            self.drives = Some(drives);
+        for row in &mut self.drives {
+            if let Ok(drive) = row.incoming.try_recv() {
+                row.drive = drive.map_or(State::Unreadable, State::Ready);
+            }
         }
         let mut chosen = None;
         egui::CentralPanel::default()
@@ -55,7 +76,6 @@ impl Start {
 
     fn choices(&mut self, ui: &mut egui::Ui, window: Option<&eframe::Frame>) -> Option<PathBuf> {
         let mut chosen = None;
-        // Beside the headline, the button stays where it is when the drives appear.
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(text::choose()).size(26.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -72,19 +92,9 @@ impl Start {
             });
         });
         ui.add_space(24.0);
-        match &self.drives {
-            None => {
-                ui.label(text::looking_for_drives());
-            }
-            Some(drives) if drives.is_empty() => {
-                ui.label(text::no_drives());
-            }
-            Some(drives) => {
-                for drive in drives {
-                    if drive_row(ui, drive).clicked() {
-                        chosen = Some(drive.path.clone());
-                    }
-                }
+        for row in &self.drives {
+            if drive_row(ui, row).clicked() {
+                chosen = Some(row.path.clone());
             }
         }
         chosen
@@ -119,40 +129,65 @@ fn in_background<T: Send + 'static>(
     receiver
 }
 
-fn drive_row(ui: &mut egui::Ui, drive: &Drive) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(WIDTH, 74.0), Sense::click());
-    let letter = drive.path.display().to_string();
-    let letter = letter.trim_end_matches('\\');
-    let name = if drive.label.is_empty() {
-        letter.to_owned()
+/// All lines are there from the start, so nothing moves under the pointer.
+fn drive_row(ui: &mut egui::Ui, row: &Row) -> egui::Response {
+    let readable = !matches!(row.drive, State::Unreadable);
+    let sense = if readable {
+        Sense::click()
     } else {
-        format!("{letter}  {}", drive.label)
+        Sense::hover()
     };
-    let used = drive.total.saturating_sub(drive.free);
-    let usage = text::drive_usage(used, drive.total, drive.free);
+    let (rect, response) = ui.allocate_exact_size(vec2(WIDTH, 74.0), sense);
+    let letter = row.path.display().to_string();
+    let letter = letter.trim_end_matches('\\');
+    let (name, usage, share) = match &row.drive {
+        State::Loading => (letter.to_owned(), text::reading().to_owned(), None),
+        State::Unreadable => (letter.to_owned(), text::unreadable_drive().to_owned(), None),
+        State::Ready(drive) => {
+            let used = drive.total.saturating_sub(drive.free);
+            (
+                format!("{letter}  {}", drive.label).trim_end().to_owned(),
+                text::drive_usage(used, drive.total, drive.free),
+                Some(used as f32 / drive.total.max(1) as f32),
+            )
+        }
+    };
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}, {usage}"))
+        egui::WidgetInfo::labeled(egui::Role::Button, readable, format!("{name}, {usage}"))
     });
+    if !readable {
+        paint_drive(ui, rect, &name, &usage, None);
+        return response;
+    }
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, 6.0, HOVERED);
     }
+    paint_drive(ui, rect, &name, &usage, share);
+    response
+}
+
+fn paint_drive(ui: &egui::Ui, rect: Rect, name: &str, usage: &str, share: Option<f32>) {
     let inner = rect.shrink2(vec2(12.0, 12.0));
-    let text = |at, align, text: &str, size| {
-        ui.painter()
-            .text(at, align, text, FontId::proportional(size), Color32::WHITE);
-    };
-    text(inner.left_top(), Align2::LEFT_TOP, &name, 19.0);
-    text(
+    let painter = ui.painter();
+    let usage = painter.text(
         inner.right_top() + vec2(0.0, 3.0),
         Align2::RIGHT_TOP,
-        &usage,
-        15.0,
+        usage,
+        FontId::proportional(15.0),
+        Color32::WHITE,
     );
-    let bar = egui::Rect::from_min_max(egui::pos2(inner.min.x, inner.max.y - 8.0), inner.max);
-    ui.painter().rect_filled(bar, 0.0, LINE.gamma_multiply(0.5));
-    let share = used as f32 / drive.total.max(1) as f32;
-    let filled = egui::Rect::from_min_size(bar.min, vec2(bar.width() * share, bar.height()));
-    ui.painter().rect_filled(filled, 0.0, Color32::WHITE);
-    response
+    let mut name = egui::text::LayoutJob::simple_singleline(
+        name.to_owned(),
+        FontId::proportional(19.0),
+        Color32::WHITE,
+    );
+    name.wrap = egui::text::TextWrapping::truncate_at_width(usage.min.x - inner.min.x - 12.0);
+    painter.galley(inner.min, painter.layout_job(name), Color32::WHITE);
+    if let Some(share) = share {
+        let bar = Rect::from_min_max(egui::pos2(inner.min.x, inner.max.y - 8.0), inner.max);
+        painter.rect_filled(bar, 0.0, LINE.gamma_multiply(0.5));
+        let filled = Rect::from_min_size(bar.min, vec2(bar.width() * share, bar.height()));
+        painter.rect_filled(filled, 0.0, Color32::WHITE);
+    }
 }

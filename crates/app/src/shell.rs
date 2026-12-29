@@ -12,7 +12,7 @@ pub fn show_in_explorer(path: &Path) -> io::Result<()> {
     let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     Command::new(PathBuf::from(windows).join("explorer.exe"))
         // Explorer has its own rules for quotes, so they must not be added automatically.
-        .raw_arg(explorer_argument(path))
+        .raw_arg(explorer_argument(path, |p| p.symlink_metadata().is_ok()))
         .spawn()
         .map(drop)
 }
@@ -30,11 +30,14 @@ pub fn plain(path: &Path) -> PathBuf {
     }
 }
 
-fn explorer_argument(path: &Path) -> OsString {
+fn explorer_argument(path: &Path, exists: impl Fn(&Path) -> bool) -> OsString {
     let path = plain(path);
-    // Explorer opens the documents folder instead if it cannot handle a path. The closest
-    // folder it does understand is more helpful.
-    let target = path.ancestors().find(|p| is_understood(p)).unwrap_or(&path);
+    // Explorer opens the documents folder instead if it cannot handle a path, or if the file
+    // was deleted since the scan. The closest folder that works is more helpful.
+    let target = path
+        .ancestors()
+        .find(|p| is_understood(p) && exists(p))
+        .unwrap_or(&path);
     let select = target == path && path.parent().is_some();
     let mut argument = OsString::from(if select { "/select,\"" } else { "\"" });
     argument.push(target);
@@ -48,7 +51,9 @@ fn is_understood(path: &Path) -> bool {
         let name = c.as_os_str().to_string_lossy();
         matches!(c, std::path::Component::Normal(_)) && (name.ends_with('.') || name.ends_with(' '))
     };
-    path.as_os_str().encode_wide().count() < MAX_PATH && !path.components().any(odd)
+    path.to_str().is_some()
+        && path.as_os_str().encode_wide().count() < MAX_PATH
+        && !path.components().any(odd)
 }
 
 #[cfg(test)]
@@ -69,7 +74,13 @@ mod tests {
             (r"C:\dir\space ", r#""C:\dir""#),
             (long.as_str(), r#""C:\dir""#),
         ] {
-            assert_eq!(explorer_argument(Path::new(path)), want, "{path}");
+            let argument = explorer_argument(Path::new(path), |_| true);
+            assert_eq!(argument, want, "{path}");
         }
+        let gone = |p: &Path| !p.ends_with("gone.txt");
+        assert_eq!(
+            explorer_argument(Path::new(r"C:\dir\gone.txt"), gone),
+            r#""C:\dir""#
+        );
     }
 }

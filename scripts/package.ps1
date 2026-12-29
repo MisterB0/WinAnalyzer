@@ -1,6 +1,7 @@
 <#
 Builds the programs and packs them for a release: dist\winanalyzer-<version>-windows-x64.zip
 #>
+#Requires -Version 7.4
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Push-Location (Join-Path $PSScriptRoot '..')
@@ -14,7 +15,8 @@ try {
 
     if (Test-Path $folder) { Remove-Item -Recurse $folder }
     New-Item -ItemType Directory $folder | Out-Null
-    Copy-Item target\release\winanalyzer-app.exe, target\release\winanalyzer.exe,
+    $built = Join-Path $metadata.target_directory 'release'
+    Copy-Item "$built\winanalyzer-app.exe", "$built\winanalyzer.exe",
         LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md $folder
 
     # The licenses of the libraries ask for their text to be passed on with the programs.
@@ -26,9 +28,15 @@ try {
         $package.repository
         ''
         Get-ChildItem $root -Recurse -File |
-            Where-Object Name -Match '^(LICEN[SC]E|COPYING|NOTICE|OFL|UFL)' |
-            Where-Object Extension -In '', '.txt', '.md', '.mit' |
+            Where-Object {
+                ($_.Name -match '^(LICEN[SC]E|COPYING|NOTICE|OFL|UFL)' -and $_.Extension -in '', '.txt', '.md', '.mit') -or
+                # Fonts are part of the program and carry their license in a text file beside them.
+                ($_.FullName -match '\\fonts\\' -and $_.Extension -eq '.txt')
+            } |
             ForEach-Object { $_.Name; ''; Get-Content -Raw $_.FullName; '' }
+    }
+    foreach ($font in 'Bitstream Vera', 'SIL Open Font License', 'UBUNTU FONT LICENCE') {
+        if (-not ($texts -match $font)) { throw "The license text for '$font' is missing." }
     }
     @($note, '') + $texts | Set-Content "$folder\THIRD-PARTY-LICENSES.txt"
 

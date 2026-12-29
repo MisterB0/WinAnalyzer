@@ -47,8 +47,8 @@ macro_rules! texts {
 texts! {
     choose: "Was möchtest du ansehen?", "What do you want to look at?";
     choose_folder: "Ordner wählen …", "Choose a folder …";
-    looking_for_drives: "Laufwerke werden gesucht …", "Looking for drives …";
-    no_drives: "Kein lesbares Laufwerk gefunden.", "No readable drive found.";
+    reading: "Wird gelesen …", "Reading …";
+    unreadable_drive: "Nicht lesbar", "Not readable";
     drives: "Laufwerke", "Drives";
     folders: "Größte Ordner", "Largest folders";
     largest_files: "Größte Dateien", "Largest files";

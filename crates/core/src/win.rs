@@ -145,69 +145,70 @@ fn unix_seconds(filetime: i64) -> u32 {
     seconds.clamp(0, i64::from(u32::MAX)) as u32
 }
 
-/// A drive that can be scanned.
+/// Name and space of a drive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drive {
-    /// Like `C:\`.
-    pub path: PathBuf,
     /// Name given by the user, often empty.
     pub label: String,
     pub total: u64,
     pub free: u64,
 }
 
-/// Lists all drives with a readable medium. May take seconds if a network drive is unreachable.
-pub fn drives() -> Vec<Drive> {
+/// Roots of all drives, like `C:\`. Quick, because it does not touch the drives.
+pub fn drives() -> Vec<PathBuf> {
+    // SAFETY: has no preconditions.
+    let present = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|i| present >> i & 1 == 1)
+        .map(|i| PathBuf::from(format!("{}:\\", char::from(b'A' + i))))
+        .collect()
+}
+
+/// `None` without a readable medium. May take many seconds if a network drive is unreachable.
+pub fn read_drive(path: &Path) -> Option<Drive> {
     let mut old_mode = 0;
     // Without this, Windows asks for a disk when a card reader is empty.
     // SAFETY: the pointer refers to a live variable.
     unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old_mode) };
-    // SAFETY: has no preconditions.
-    let present = unsafe { GetLogicalDrives() };
-    let drives = (0..26)
-        .filter(|i| present >> i & 1 == 1)
-        .filter_map(|i| {
-            let path = PathBuf::from(format!("{}:\\", char::from(b'A' + i)));
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-            let (mut total, mut free) = (0, 0);
-            // SAFETY: the path is zero-terminated and both pointers refer to live variables.
-            let ok = unsafe {
-                GetDiskFreeSpaceExW(wide.as_ptr(), ptr::null_mut(), &mut total, &mut free)
-            };
-            if ok == 0 || total == 0 {
-                return None;
-            }
-            let mut label = [0u16; 261];
-            // SAFETY: the path is zero-terminated, the buffer is as long as stated, and all
-            // other results are optional.
-            let ok = unsafe {
-                GetVolumeInformationW(
-                    wide.as_ptr(),
-                    label.as_mut_ptr(),
-                    label.len() as u32,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    0,
-                )
-            };
-            let length = label.iter().position(|&c| c == 0).unwrap_or(0);
-            Some(Drive {
-                path,
-                label: if ok == 0 {
-                    String::new()
-                } else {
-                    String::from_utf16_lossy(&label[..length])
-                },
-                total,
-                free,
-            })
-        })
-        .collect();
+    let drive = query_drive(path);
     // SAFETY: restores the mode from above. The previous value is not needed.
     unsafe { SetThreadErrorMode(old_mode, ptr::null_mut()) };
-    drives
+    drive
+}
+
+fn query_drive(path: &Path) -> Option<Drive> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut total, mut free) = (0, 0);
+    // SAFETY: the path is zero-terminated and both pointers refer to live variables.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), ptr::null_mut(), &mut total, &mut free) };
+    if ok == 0 || total == 0 {
+        return None;
+    }
+    let mut label = [0u16; 261];
+    // SAFETY: the path is zero-terminated, the buffer is as long as stated, and all other
+    // results are optional.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    let length = label.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(Drive {
+        label: if ok == 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&label[..length])
+        },
+        total,
+        free,
+    })
 }
 
 /// Whether Windows is displayed in German.
@@ -444,12 +445,12 @@ mod tests {
 
     #[test]
     fn system_drive_is_listed() {
-        let drives = drives();
         let system = std::env::var("SystemDrive").unwrap();
         let path = PathBuf::from(format!("{system}\\"));
-        let drive = drives.iter().find(|d| d.path == path).unwrap();
+        assert!(drives().contains(&path));
+        let drive = read_drive(&path).unwrap();
         assert!(drive.total > drive.free && drive.free > 0);
-        assert!(drives.iter().all(|d| d.total > 0));
+        assert_eq!(read_drive(Path::new(r"C:\does\not\exist\")), None);
         prefers_german(); // must not crash, the answer depends on the computer
     }
 

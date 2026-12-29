@@ -103,6 +103,10 @@ pub struct Analysis {
     found: Option<Found>,
     /// The file last clicked in a list. Marked in the scene.
     selected: Option<NodeId>,
+    /// State at the end of the last frame. Both use up the Esc key themselves.
+    search_had_focus: bool,
+    search_has_focus: bool,
+    menu_was_open: bool,
     /// What the context menu of the scene is about.
     menu_node: NodeId,
     /// The user wants to choose another drive.
@@ -143,6 +147,9 @@ impl Analysis {
             search: String::new(),
             found: None,
             selected: None,
+            search_had_focus: false,
+            search_has_focus: false,
+            menu_was_open: false,
             menu_node: Tree::ROOT,
             leaving: false,
             pending: None,
@@ -171,8 +178,9 @@ impl Analysis {
         if update.hover.is_some() {
             self.hover_text = update.hover;
         }
-        if update.found.is_some() && !self.search.is_empty() {
-            self.found = update.found;
+        // Ignore answers to what was typed before.
+        if let Some(found) = update.found.filter(|f| f.text == self.search.trim()) {
+            self.found = Some(found);
         }
         for (purpose, path) in update.paths {
             match purpose {
@@ -311,7 +319,11 @@ impl Analysis {
     fn set_search(&mut self, text: String) {
         self.worker.search(text.trim());
         self.search = text;
-        if self.search.trim().is_empty() {
+        if self
+            .found
+            .as_ref()
+            .is_some_and(|f| !self.search.trim().starts_with(&f.text))
+        {
             self.found = None;
         }
     }
@@ -377,9 +389,11 @@ impl Analysis {
                 self.zoom(factor, [f64::from(at.x), f64::from(at.y)]);
             }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.search.is_empty() {
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.menu_was_open;
+        if escape && !self.search.is_empty() {
             self.set_search(String::new());
-        } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+        } else if escape
+            && !self.search_had_focus
             && let Some((focus, _)) = self.focus_box()
             && let Some(parent) = focus.parent
         {
@@ -730,7 +744,11 @@ impl Analysis {
                 self.leaving |= link(ui, text::drives()).clicked();
                 for (dir, name) in &info.crumbs {
                     ui.label("›");
-                    let link = link(ui, name);
+                    let place = link(ui, name).rect;
+                    let id = ui.scope_id().with(("crumb", dir));
+                    let link = ui
+                        .interact(place, id, Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     node_menu(&link, *dir, &self.worker);
                     if link.clicked() {
                         open = Some(*dir);
@@ -851,6 +869,7 @@ impl Analysis {
         if ui.input_mut(|i| i.consume_shortcut(&find)) {
             field.request_focus();
         }
+        self.search_has_focus = field.has_focus();
         if text != self.search {
             self.set_search(text);
         }
@@ -864,7 +883,9 @@ impl Analysis {
         let mut clicked = None;
         for row in rows {
             let selected = row.node.is_some() && row.node == self.selected;
-            let response = list_row(ui, row, most, selected);
+            // Lines change places during a scan. An open menu has to stay with its folder.
+            let id = ui.scope_id().with(("row", row.node));
+            let response = list_row(ui, id, row, most, selected);
             if let Some(node) = row.node {
                 node_menu(&response, node, &self.worker);
             }
@@ -900,6 +921,8 @@ impl Analysis {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ui, |ui| self.canvas(ui, now));
+        self.menu_was_open = egui::Popup::is_any_open(ui.ctx());
+        self.search_had_focus = self.search_has_focus;
 
         // Only after a frame that asked for the next one does the time in between say something
         // about the speed. Otherwise the app may just have been waiting for something to do.
@@ -968,13 +991,20 @@ fn node_menu(response: &egui::Response, node: NodeId, worker: &Worker) {
     });
 }
 
-fn list_row(ui: &mut egui::Ui, row: &Row, most: u64, selected: bool) -> egui::Response {
+fn list_row(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    row: &Row,
+    most: u64,
+    selected: bool,
+) -> egui::Response {
     let sense = if row.node.is_some() {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, mut response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), sense);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let mut response = ui.interact(rect, id, sense);
     if row.node.is_some() {
         response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -1157,6 +1187,19 @@ mod tests {
             }
         }
 
+        fn right_click(&mut self, at: Pos2) {
+            self.point_at(at);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            self.frame(vec![]);
+        }
+
         fn drag(&mut self, from: Pos2, by: Vec2) {
             self.point_at(from);
             let button = |pos, pressed| egui::Event::PointerButton {
@@ -1262,6 +1305,50 @@ mod tests {
         h.escape();
         h.until_opened(&top);
         assert!(h.app.selected.is_none());
+    }
+
+    #[test]
+    fn open_menu_keeps_its_folder_when_the_list_changes() {
+        let mut h = Harness::new();
+        h.right_click(FIRST_ROW);
+        h.app.info.as_mut().unwrap().rows.swap(0, 1);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        for y in (10..90).step_by(6) {
+            h.click(FIRST_ROW + vec2(30.0, y as f32));
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(4));
+                h.frame(vec![]);
+            }
+            if h.copied.is_some() {
+                break;
+            }
+            // The click missed the entry and closed the menu. Start again.
+            h.app.info.as_mut().unwrap().rows.swap(0, 1);
+            h.right_click(FIRST_ROW);
+            h.app.info.as_mut().unwrap().rows.swap(0, 1);
+            h.frame(vec![]);
+        }
+        let copied = h.copied.clone().expect("nothing copied");
+        assert!(copied.ends_with("big"), "{copied}");
+    }
+
+    #[test]
+    fn escape_closes_menus_and_leaves_the_search_field_first() {
+        let mut h = Harness::new();
+        let top = h.opened();
+        h.click(FIRST_ROW);
+        h.until_opened("big");
+        h.right_click(FIRST_ROW);
+        h.escape();
+        assert!(h.app.pending.is_none(), "menu");
+        h.frame(vec![]);
+        h.click(SEARCH);
+        h.escape();
+        assert!(h.app.pending.is_none(), "search field");
+        h.frame(vec![]);
+        h.escape();
+        h.until_opened(&top);
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub struct Info {
 /// Answer to [`Worker::search`].
 #[derive(Clone, Debug)]
 pub struct Found {
+    /// What was searched for.
+    pub text: String,
     pub total: u64,
     /// The largest matches.
     pub rows: Vec<Row>,
@@ -102,6 +104,8 @@ struct Request {
     paths: Vec<(Purpose, NodeId)>,
     /// Kept up to date during a scan. Empty if nothing is searched for.
     search: String,
+    /// The text was not looked for yet.
+    search_is_new: bool,
     quit: bool,
 }
 
@@ -132,6 +136,7 @@ impl Worker {
                 hover: None,
                 paths: Vec::new(),
                 search: String::new(),
+                search_is_new: false,
                 quit: false,
             }),
             changed: Condvar::new(),
@@ -169,7 +174,11 @@ impl Worker {
     }
 
     pub fn search(&self, text: &str) {
-        text.clone_into(&mut lock(&self.shared.request).search);
+        {
+            let mut request = lock(&self.shared.request);
+            text.clone_into(&mut request.search);
+            request.search_is_new = true;
+        }
         self.shared.changed.notify_one();
     }
 
@@ -241,7 +250,7 @@ fn run(root: &Path, shared: &Shared) {
         // Holding the lock from the check to the wait means that no request can be missed.
         let answered = request.focus == publisher.focus
             && Some(request.arrangement) == publisher.arrangement
-            && request.search == publisher.search
+            && !request.search_is_new
             && request.paths.is_empty()
             && request.hover.is_none();
         if !request.quit && answered {
@@ -262,7 +271,6 @@ struct Publisher<'a> {
     volume_used: Option<u64>,
     focus: NodeId,
     arrangement: Option<Arrangement>,
-    search: String,
     last_search: Option<Instant>,
     last_scene: Option<Instant>,
     last_info: Option<Instant>,
@@ -279,7 +287,6 @@ impl<'a> Publisher<'a> {
             volume_used,
             focus: Tree::ROOT,
             arrangement: None,
-            search: String::new(),
             last_search: None,
             last_scene: None,
             last_info: None,
@@ -294,7 +301,7 @@ impl<'a> Publisher<'a> {
 
     /// Returns the folder the window wants to see.
     fn publish(&mut self, tree: &Tree, stats: &ScanStats, state: State) -> NodeId {
-        let (focus, arrangement, hover, paths, search) = {
+        let (focus, arrangement, hover, paths, search, search_is_new) = {
             let mut request = lock(&self.shared.request);
             (
                 request.focus,
@@ -302,6 +309,7 @@ impl<'a> Publisher<'a> {
                 request.hover.take(),
                 std::mem::take(&mut request.paths),
                 request.search.clone(),
+                std::mem::take(&mut request.search_is_new),
             )
         };
         let scanning = state == State::Scanning;
@@ -322,7 +330,7 @@ impl<'a> Publisher<'a> {
             .map(|(purpose, node)| (purpose, tree.path(node)))
             .collect();
         let searching = !search.is_empty()
-            && (search != self.search
+            && (search_is_new
                 || self
                     .last_search
                     .is_none_or(|t| scanning && t.elapsed() >= SEARCH_INTERVAL));
@@ -330,7 +338,6 @@ impl<'a> Publisher<'a> {
             update.found = Some(find(tree, &search));
             self.last_search = Some(Instant::now());
         }
-        self.search = search;
         if rearranged || due(self.last_scene, SCENE_INTERVAL) {
             let unread = self
                 .volume_used
@@ -462,6 +469,7 @@ fn find(tree: &Tree, text: &str) -> Found {
         }
     });
     Found {
+        text: text.to_owned(),
         total: result.total,
         rows: rows.collect(),
     }
@@ -629,6 +637,19 @@ mod tests {
             });
             let few = |u: &Update| u.scene.as_ref().is_some_and(|s| s.points.len() <= 50);
             wait(&worker, few);
+        }
+    }
+
+    #[test]
+    fn repeated_search_is_answered_again() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("film.mp4"), "x").unwrap();
+        let worker = start(tmp.path());
+        wait(&worker, |u| state(u) == Some(&State::Done));
+        for _ in 0..20 {
+            worker.search("film");
+            wait(&worker, |u| u.found.is_some());
+            worker.search("");
         }
     }
 
