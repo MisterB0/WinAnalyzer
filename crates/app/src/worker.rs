@@ -1,0 +1,496 @@
+//! The thread that owns the file tree. The window only ever sees finished results.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use winanalyzer_core::{
+    BoxOptions, BoxScene, EntryKind, FileType, NodeId, PointKey, ScanOptions, ScanStats, Tree,
+    layout_boxes, normalize_root, scan, volume_used,
+};
+
+use crate::text;
+
+const POINT_BUDGET: usize = 100_000;
+const SCENE_INTERVAL: Duration = Duration::from_secs(1);
+const INFO_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_ROWS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Scanning,
+    Done,
+    Stopped,
+    Failed(String),
+}
+
+/// One line in the side panel.
+#[derive(Clone, Debug)]
+pub struct Row {
+    /// Set for folders, which can be opened.
+    pub dir: Option<NodeId>,
+    pub name: String,
+    pub bytes: u64,
+    pub by_type: [u64; FileType::COUNT],
+}
+
+/// Facts about the opened folder.
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub state: State,
+    /// From the scanned folder down to the opened one.
+    pub crumbs: Vec<(NodeId, String)>,
+    pub bytes: u64,
+    pub files: u64,
+    pub rows: Vec<Row>,
+    /// Whether `rows` lists folders rather than files.
+    pub lists_folders: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Hover {
+    pub key: PointKey,
+    pub title: String,
+    pub path: String,
+}
+
+/// What is new since the last call to [`Worker::take`].
+#[derive(Debug, Default)]
+pub struct Update {
+    pub scene: Option<Arc<BoxScene>>,
+    pub info: Option<Info>,
+    pub hover: Option<Hover>,
+}
+
+struct Request {
+    focus: NodeId,
+    hover: Option<PointKey>,
+    quit: bool,
+}
+
+struct Shared {
+    request: Mutex<Request>,
+    changed: Condvar,
+    cancel: AtomicBool,
+    update: Mutex<Update>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+/// Scans a folder and answers questions about it. Dropping it stops the thread.
+pub struct Worker {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    /// `wake` is called whenever [`Worker::take`] has something new.
+    pub fn start(root: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Worker {
+        let shared = Arc::new(Shared {
+            request: Mutex::new(Request {
+                focus: Tree::ROOT,
+                hover: None,
+                quit: false,
+            }),
+            changed: Condvar::new(),
+            cancel: AtomicBool::new(false),
+            update: Mutex::default(),
+            wake: Box::new(wake),
+        });
+        let thread = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || run(&root, &shared))
+        };
+        Worker {
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn open(&self, dir: NodeId) {
+        lock(&self.shared.request).focus = dir;
+        self.shared.changed.notify_one();
+    }
+
+    /// Asks for the name and location of a point.
+    pub fn hover(&self, key: Option<PointKey>) {
+        lock(&self.shared.request).hover = key;
+        self.shared.changed.notify_one();
+    }
+
+    /// Ends the scan but keeps what was found.
+    pub fn stop(&self) {
+        self.shared.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take(&self) -> Update {
+        std::mem::take(&mut *lock(&self.shared.update))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        lock(&self.shared.request).quit = true;
+        self.stop();
+        self.shared.changed.notify_one();
+        if let Some(thread) = self.thread.take() {
+            // A panic was already reported by the thread itself.
+            let _ = thread.join();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn run(root: &PathBuf, shared: &Shared) {
+    let mut publisher = Publisher::new(shared, root);
+    let result = scan(
+        root,
+        &ScanOptions::default(),
+        &shared.cancel,
+        &mut |tree, stats| {
+            if shared.cancel.load(Ordering::Relaxed) || stats.complete {
+                return None; // The final state is published below.
+            }
+            Some(publisher.publish(tree, stats, State::Scanning))
+        },
+    );
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            lock(&shared.update).info = Some(Info {
+                state: State::Failed(text::error(&error)),
+                crumbs: Vec::new(),
+                bytes: 0,
+                files: 0,
+                rows: Vec::new(),
+                lists_folders: true,
+                notes: Vec::new(),
+            });
+            (shared.wake)();
+            return;
+        }
+    };
+
+    let state = if result.stats.complete {
+        State::Done
+    } else {
+        State::Stopped
+    };
+    publisher.scan_ended();
+    loop {
+        if lock(&shared.request).quit {
+            return;
+        }
+        publisher.publish(&result.tree, &result.stats, state.clone());
+        let request = lock(&shared.request);
+        // Holding the lock from the check to the wait means that no request can be missed.
+        if !request.quit && request.focus == publisher.focus && request.hover == publisher.hover {
+            drop(
+                shared
+                    .changed
+                    .wait(request)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+}
+
+/// Remembers what the window already knows, to send only what is due.
+struct Publisher<'a> {
+    shared: &'a Shared,
+    /// Bytes in use on the drive, if a whole drive is scanned.
+    volume_used: Option<u64>,
+    focus: NodeId,
+    hover: Option<PointKey>,
+    last_scene: Option<Instant>,
+    last_info: Option<Instant>,
+}
+
+impl<'a> Publisher<'a> {
+    fn new(shared: &'a Shared, root: &PathBuf) -> Self {
+        let volume_used = normalize_root(root)
+            .ok()
+            .filter(|full| full.parent().is_none())
+            .and_then(|full| volume_used(&full).ok());
+        Publisher {
+            shared,
+            volume_used,
+            focus: Tree::ROOT,
+            hover: None,
+            last_scene: None,
+            last_info: None,
+        }
+    }
+
+    fn scan_ended(&mut self) {
+        self.last_scene = None;
+        self.last_info = None;
+    }
+
+    /// Returns the folder the window wants to see.
+    fn publish(&mut self, tree: &Tree, stats: &ScanStats, state: State) -> NodeId {
+        let (focus, hover) = {
+            let request = lock(&self.shared.request);
+            (request.focus, request.hover)
+        };
+        let scanning = state == State::Scanning;
+        let moved = focus != self.focus;
+        let due = |last: Option<Instant>, interval| {
+            moved || last.is_none_or(|t| scanning && t.elapsed() >= interval)
+        };
+
+        let mut update = Update::default();
+        if due(self.last_info, INFO_INTERVAL) {
+            update.info = Some(self.info(tree, stats, focus, state));
+            self.last_info = Some(Instant::now());
+        }
+        if hover != self.hover {
+            update.hover = hover.map(|key| describe(tree, key));
+        }
+        if due(self.last_scene, SCENE_INTERVAL) {
+            let unread = self
+                .volume_used
+                .map_or(0, |used| used.saturating_sub(tree.allocated(Tree::ROOT)));
+            let options = BoxOptions {
+                budget: POINT_BUDGET,
+                unread,
+                finished: !scanning,
+            };
+            update.scene = Some(Arc::new(layout_boxes(tree, focus, &options)));
+            self.last_scene = Some(Instant::now());
+        }
+        self.focus = focus;
+        self.hover = hover;
+
+        if update.scene.is_some() || update.info.is_some() || update.hover.is_some() {
+            {
+                let mut pending = lock(&self.shared.update);
+                pending.scene = update.scene.or(pending.scene.take());
+                pending.info = update.info.or(pending.info.take());
+                pending.hover = update.hover.or(pending.hover.take());
+            }
+            (self.shared.wake)();
+        }
+        focus
+    }
+
+    fn info(&self, tree: &Tree, stats: &ScanStats, focus: NodeId, state: State) -> Info {
+        let mut crumbs = vec![(focus, tree.name(focus).to_string_lossy().into_owned())];
+        let mut dir = focus;
+        while let Some(parent) = tree.parent(dir) {
+            crumbs.push((parent, tree.name(parent).to_string_lossy().into_owned()));
+            dir = parent;
+        }
+        crumbs.reverse();
+        crumbs[0].1 = display_path(&crumbs[0].1);
+
+        let (dirs, files): (Vec<_>, Vec<_>) = tree
+            .children(focus)
+            .filter(|&c| tree.kind(c) != EntryKind::Link)
+            .partition(|&c| tree.kind(c) == EntryKind::Dir);
+        let lists_folders = !dirs.is_empty();
+        let mut rows: Vec<Row> = largest(tree, if lists_folders { dirs } else { files.clone() })
+            .into_iter()
+            .map(|id| {
+                let totals = tree.totals(id);
+                let mut by_type = [0; FileType::COUNT];
+                by_type[tree.file_type(id) as usize] = tree.allocated(id);
+                Row {
+                    dir: totals.map(|_| id),
+                    name: tree.name(id).to_string_lossy().into_owned(),
+                    bytes: tree.allocated(id),
+                    by_type: totals.map_or(by_type, |t| t.allocated_by_type),
+                }
+            })
+            .collect();
+        if lists_folders && !files.is_empty() {
+            let mut by_type = [0; FileType::COUNT];
+            for &file in &files {
+                by_type[tree.file_type(file) as usize] += tree.allocated(file);
+            }
+            rows.push(Row {
+                dir: None,
+                name: text::own_files(files.len() as u64),
+                bytes: by_type.iter().sum(),
+                by_type,
+            });
+            rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+        }
+
+        let mut notes = Vec::new();
+        if state != State::Scanning {
+            if state == State::Done
+                && focus == Tree::ROOT
+                && let Some(used) = self.volume_used
+            {
+                notes.push(text::unaccounted(used, tree.allocated(Tree::ROOT)));
+            }
+            let unreadable = stats.denied + stats.failed;
+            if unreadable > 0 {
+                notes.push(text::unreadable(unreadable));
+            }
+        }
+        Info {
+            state,
+            crumbs,
+            bytes: tree.allocated(focus),
+            files: tree.totals(focus).map_or(0, |t| t.files),
+            rows,
+            lists_folders,
+            notes,
+        }
+    }
+}
+
+fn largest(tree: &Tree, mut ids: Vec<NodeId>) -> Vec<NodeId> {
+    let key = |&id: &NodeId| (std::cmp::Reverse(tree.allocated(id)), id);
+    if ids.len() > MAX_ROWS {
+        ids.select_nth_unstable_by_key(MAX_ROWS, key);
+        ids.truncate(MAX_ROWS);
+    }
+    ids.sort_by_key(key);
+    ids
+}
+
+fn describe(tree: &Tree, key: PointKey) -> Hover {
+    let (title, dir) = match key {
+        PointKey::File(file) => {
+            let mut size = text::size(tree.allocated(file));
+            let logical = text::size(tree.logical(file));
+            if logical != size {
+                size = format!("{size} belegt, {logical} Dateigröße");
+            }
+            let name = tree.name(file).to_string_lossy().into_owned();
+            let dir = tree.parent(file).unwrap_or(Tree::ROOT);
+            (format!("{name}, {size}"), dir)
+        }
+        PointKey::Rest(dir) => (String::new(), dir),
+    };
+    Hover {
+        key,
+        title,
+        path: display_path(&tree.path(dir).to_string_lossy()),
+    }
+}
+
+fn display_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn start(root: &Path) -> Worker {
+        Worker::start(root.to_owned(), || {})
+    }
+
+    /// Collects updates until `done` accepts what has arrived so far.
+    fn wait(worker: &Worker, done: impl Fn(&Update) -> bool) -> Update {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut all = Update::default();
+        loop {
+            let new = worker.take();
+            all.scene = new.scene.or(all.scene);
+            all.info = new.info.or(all.info);
+            all.hover = new.hover.or(all.hover);
+            if done(&all) {
+                return all;
+            }
+            assert!(Instant::now() < deadline, "timed out with {all:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn state(update: &Update) -> Option<&State> {
+        update.info.as_ref().map(|i| &i.state)
+    }
+
+    #[test]
+    fn finishes_with_scene_and_info() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub").join("film.mp4"), vec![0; 50_000]).unwrap();
+        fs::write(tmp.path().join("a.zip"), vec![0; 9_000]).unwrap();
+        let worker = start(tmp.path());
+        let update = wait(&worker, |u| {
+            state(u) == Some(&State::Done) && u.scene.is_some()
+        });
+        let info = update.info.unwrap();
+        assert_eq!((info.files, info.crumbs.len()), (2, 1));
+        assert_eq!(info.rows[0].name, "sub");
+        assert_eq!(
+            info.rows[0].by_type[FileType::Video as usize],
+            info.rows[0].bytes
+        );
+        assert_eq!(info.rows[1].name, crate::text::own_files(1));
+        assert_eq!(update.scene.unwrap().points.len(), 2);
+    }
+
+    #[test]
+    fn open_and_hover_answer_after_the_scan() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub").join("film.mp4"), vec![0; 50_000]).unwrap();
+        let worker = start(tmp.path());
+        let first = wait(&worker, |u| {
+            state(u) == Some(&State::Done) && u.scene.is_some()
+        });
+        let sub = first.info.unwrap().rows[0].dir.unwrap();
+        worker.open(sub);
+        let second = wait(&worker, |u| {
+            u.scene.as_ref().is_some_and(|s| s.focus == sub)
+        });
+        let second = wait(&worker, |_| true).info.or(second.info).unwrap();
+        assert_eq!(second.crumbs.last().unwrap().1, "sub");
+        assert_eq!(
+            (second.rows[0].name.as_str(), second.rows[0].dir),
+            ("film.mp4", None)
+        );
+
+        let key = first.scene.unwrap().points[0].key;
+        worker.hover(Some(key));
+        let hover = wait(&worker, |u| u.hover.is_some()).hover.unwrap();
+        assert_eq!(hover.key, key);
+        assert!(hover.title.starts_with("film.mp4"), "{}", hover.title);
+        assert!(hover.path.ends_with("sub"), "{}", hover.path);
+    }
+
+    #[test]
+    fn missing_folder_reports_failure() {
+        let tmp = tempdir().unwrap();
+        let worker = start(&tmp.path().join("nowhere"));
+        let update = wait(&worker, |u| u.info.is_some());
+        assert!(matches!(state(&update), Some(State::Failed(m)) if m.contains("nowhere")));
+    }
+
+    #[test]
+    fn drop_during_scan_returns_quickly() {
+        let worker = start(Path::new(r"C:\Windows"));
+        wait(&worker, |u| u.info.is_some());
+        let started = Instant::now();
+        drop(worker);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stop_keeps_what_was_found() {
+        let worker = start(Path::new(r"C:\Windows"));
+        wait(&worker, |u| u.scene.is_some());
+        worker.stop();
+        let update = wait(&worker, |u| state(u) == Some(&State::Stopped));
+        assert!(!update.info.unwrap().rows.is_empty());
+    }
+}

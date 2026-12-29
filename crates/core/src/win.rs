@@ -18,6 +18,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileIdBothDirectoryInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, OPEN_EXISTING,
 };
 
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+};
+
 use crate::batch::{DirBatch, EntryKind, ReadStatus};
 
 const BUFFER_BYTES: usize = 64 * 1024;
@@ -148,6 +152,21 @@ pub fn volume_used(path: &Path) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(total.saturating_sub(free))
+}
+
+/// Whether the user wants animations ("Animation effects" in the Windows settings).
+pub fn animations_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    // SAFETY: for this action, Windows writes one BOOL to the pointer, which refers to a live i32.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&raw mut enabled).cast::<c_void>(),
+            0,
+        )
+    };
+    ok == 0 || enabled != 0
 }
 
 fn last_error() -> u32 {
