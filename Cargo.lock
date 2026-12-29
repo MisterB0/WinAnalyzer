@@ -92,6 +92,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "winanalyzer"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "winanalyzer-core",
+]
+
+[[package]]
 name = "winanalyzer-core"
 version = "0.1.0"
 dependencies = [
